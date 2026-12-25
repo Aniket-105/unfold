@@ -145,6 +145,12 @@ The running UI was also exercised against the local server: lesson generation, b
 - **Impact:** Requests such as an ML hierarchy or an AI block diagram were rejected during an AI lesson because those details were not already drawn.
 - **Status:** Fixed. Related AI/ML extensions are explicitly in scope, and draw/diagram requests from chat now invoke the board follow-up renderer. Inline JavaScript syntax check passed.
 
+### P1 — Chalkboard text labels can overlap even when components are separated
+
+- **Evidence:** Component placement checks component rectangles, while labels are rendered outside those rectangles after placement (`server/lesson/layout.py`, `_find_rect`, `_label_ops`). Two nearby components can therefore produce overlapping labels.
+- **Impact:** Board diagrams can show doubled or unreadable labels, making otherwise relevant drawings hard to follow.
+- **Status:** Partially fixed. The layout snapshot now moves colliding text to the nearest clear row, and diagram prompts discourage duplicate labels. A follow-up redraw also clears the canvas before replaying the full layout. The remaining check is visual review across a broader range of model-generated diagrams.
+
 ### P2 — There is no checked-in automated regression suite
 
 - **Evidence:** The project has no `tests/` directory or test command. Earlier generated checks lived in temporary OpenCode paths, not in the repository.

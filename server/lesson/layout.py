@@ -960,6 +960,37 @@ class _Engine:
 
     def snapshot(self) -> LayoutResult:
         ops = [copy.deepcopy(op) for owner, op in self._tagged if self._owner_alive(owner)]
+        # Component rectangles can be apart while their labels (usually drawn
+        # just above each rectangle) still collide. Nudge only text ops onto
+        # the nearest clear row, keeping their horizontal alignment intact.
+        placed_text: list[tuple[float, float, float, float]] = []
+        step = max(22.0 * self.sy, 20.0)
+        for op in ops:
+            if op.get("t") != "text" or not isinstance(op.get("text"), str):
+                continue
+            size = max(MIN_FONT_SIZE, min(MAX_FONT_SIZE, int(op.get("size", 24))))
+            width = min(self.width, _text_width(op["text"], size))
+            cx = float(op.get("x", self.width / 2))
+            left, right = cx - width / 2 - 5, cx + width / 2 + 5
+            baseline = float(op.get("y", self.height / 2))
+
+            def bounds_at(y: float) -> tuple[float, float, float, float]:
+                return left, y - size - 4, right, y + 5
+
+            offsets = [0.0]
+            for ring in range(1, 15):
+                offsets.extend((-step * ring, step * ring))
+            chosen = baseline
+            for offset in offsets:
+                candidate = max(size + 4, min(self.height - 5, baseline + offset))
+                rect = bounds_at(candidate)
+                if not any(not (rect[2] <= other[0] or other[2] <= rect[0] or
+                                rect[3] <= other[1] or other[3] <= rect[1])
+                           for other in placed_text):
+                    chosen = candidate
+                    break
+            op["y"] = _round(chosen)
+            placed_text.append(bounds_at(chosen))
         components = {c.id: c.to_dict() for c in self._active_components()}
         return LayoutResult(ops, self.errors, self.warnings, components, self.width, self.height)
 
