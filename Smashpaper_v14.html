@@ -1513,15 +1513,26 @@ body > div[style*="height:760px"] > header h1,
   document.getElementById('r-back').addEventListener('click', () => { clearR(); screenR.classList.remove('active'); showScreen(1); });
   rBuild.addEventListener('click', () => {
     if (rBuild.disabled) return;
+    const requestedMinutes = Math.min(30, Math.max(1, Math.round(Number(durationInput.value) || 5)));
+    setDuration(requestedMinutes);
     const chosen = [...rList.querySelectorAll('.r-item')].map((c, i) => c.checked ? researchSources[i] : null).filter(Boolean);
     const chosenNotes = chosen.map(s => s.content).filter(Boolean).join('\n\n').slice(0, 18000) || researchNotes;
     const topicText = document.getElementById('s2-title').textContent;
     rBuild.disabled = true; rBuild.textContent = 'Building your syllabus…';
-    fetch(window.smashpaperApiUrl('/api/syllabus'), { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ topic: topicText, level: state.level, language: state.language, goal: state.goal, minutes: Number(state.duration), notes: chosenNotes, sources: chosen.slice(0, 12).map(s => ({ title: s.name, url: s.url || '', kind: s.kind || 'notes', content: s.content || '' })), source: state.source, session_id: uploadSessionId }) })
+    fetch(window.smashpaperApiUrl('/api/syllabus'), { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ topic: topicText, level: state.level, language: state.language, goal: state.goal, minutes: requestedMinutes, notes: chosenNotes, sources: chosen.slice(0, 12).map(s => ({ title: s.name, url: s.url || '', kind: s.kind || 'notes', content: s.content || '' })), source: state.source, session_id: uploadSessionId }) })
       .then(async response => { let data; try { data = JSON.parse(await response.text()); } catch (_) { throw new Error('The server could not save the syllabus. Please retry.'); } if (!response.ok) throw new Error(data.detail || 'Could not build the syllabus.'); return data; })
       .then(data => {
-        lessons = (data.lessons || []).map((item, i) => ({ id: item.id, sessionId: data.session_id, title: item.title || 'Lesson ' + (i + 1), desc: item.description || '', min: item.minutes || 1, steps: item.steps || [], quiz: item.quiz || null, sources: item.sources || [], chalk: { title: item.title || topicText, steps: item.steps || [], quiz: item.quiz || null, sources: item.sources || [], session_id: data.session_id, lesson_id: item.id } }));
-        renderOverview(lessons.length, state.duration, data.overview, data.key_points);
+        lessons = (data.lessons || []).map((item, i) => {
+          const proposedTitle = String(item.title || '').trim();
+          const title = proposedTitle && !/^(?:[.…\s-]+|tbd|untitled|lesson\s*\d*)$/i.test(proposedTitle)
+            ? proposedTitle : topicText + ' — Part ' + (i + 1);
+          return { id: item.id, sessionId: data.session_id, title, desc: item.description || '', min: item.minutes || 1, steps: item.steps || [], quiz: item.quiz || null, sources: item.sources || [], chalk: { title, steps: item.steps || [], quiz: item.quiz || null, sources: item.sources || [], session_id: data.session_id, lesson_id: item.id } };
+        });
+        const returnedMinutes = lessons.reduce((sum, item) => sum + Number(item.min || 0), 0);
+        if (lessons.length && returnedMinutes !== requestedMinutes) {
+          lessons.forEach((item, i) => { item.min = Math.floor(requestedMinutes / lessons.length) + (i < requestedMinutes % lessons.length ? 1 : 0); });
+        }
+        renderOverview(lessons.length, requestedMinutes, data.overview, data.key_points);
         renderLessons();
         renderSyllabusSources(chosen.map(s => s.name));
         clearR(); screenR.classList.remove('active'); showScreen(2);
@@ -1948,8 +1959,9 @@ body > div[style*="height:760px"] > header h1,
   }, { passive: true });
   items.forEach(el => el.addEventListener('click', () => { const v = Number(el.dataset.v); setValue(v, true); scrollTo(v); }));
   box.addEventListener('change', () => { const v = clamp(box.value); setValue(v); scrollTo(v); });
-  scrollTo(5);
-  setValue(30);
+  const initialDuration = clamp(box.value);
+  scrollTo(initialDuration);
+  setValue(initialDuration);
 })();
 </script>
 <script id="smashpaper-pickers-js">

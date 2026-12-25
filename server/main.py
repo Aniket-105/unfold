@@ -495,7 +495,14 @@ Make the lessons specific and useful, with exactly 3 distinct teaching beats eac
         if not isinstance(item, dict):
             raise HTTPException(502, "The lesson plan contains an invalid lesson.")
         item["description"] = str(item.get("description") or "Built around the key ideas and examples.")[:500]
-        item["title"] = str(item.get("title") or f"Lesson {i + 1}")[:160]
+        title = str(item.get("title") or "").strip()[:160]
+        if not title or re.fullmatch(r"[\s.…-]+", title) or title.casefold() in {"tbd", "untitled", "lesson"}:
+            title_options = [
+                f"Understanding {req.topic}", f"How {req.topic} works", f"Applying {req.topic}",
+                f"Examples of {req.topic}", f"Using {req.topic} in practice",
+            ]
+            title = title_options[min(i, len(title_options) - 1)][:160]
+        item["title"] = title
         item["minutes"] = bounded_int(item.get("minutes"), 1)
         item["steps"] = item.get("steps") if isinstance(item.get("steps"), list) else []
         item["steps"] = [step for step in item["steps"][:8] if isinstance(step, dict)]
