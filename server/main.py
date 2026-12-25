@@ -470,6 +470,27 @@ Create exactly {lesson_count} lessons that build from foundations to application
     lessons = data.get("lessons") if isinstance(data, dict) else None
     if not isinstance(lessons, list) or not lessons:
         raise HTTPException(502, "Sarvam did not return a usable lesson plan. Please retry.")
+    if len(lessons) < lesson_count:
+        missing_count = lesson_count - len(lessons)
+        existing_titles = [str(item.get("title", ""))[:120] for item in lessons if isinstance(item, dict)]
+        completion_prompt = f"""Complete this syllabus with exactly {missing_count} additional lessons, continuing its progression.
+Topic: {req.topic}
+Level: {req.level}
+Language: {req.language}
+Goal: {req.goal}
+Existing lesson titles (do not repeat): {json.dumps(existing_titles, ensure_ascii=False)}
+Allocate these remaining lesson minutes in order: {lesson_minutes[len(lessons):]}
+Return JSON only: {{"lessons":[{{"title":"...","description":"...","minutes":2,"steps":[{{"heading":"...","say":"Teach one clear idea with an example.","picture":"...","check":{{"question":"...","options":["...","...","..."],"answer":0,"why":"..."}}}}],"quiz":{{"question":"...","options":["...","...","..."],"answer":0,"why":"..."}}}}]}}
+Make the lessons specific and useful, with exactly 3 distinct teaching beats each. Keep the JSON concise and use the requested language. Do not return existing lessons."""
+        try:
+            completion = safe_json(await chat([{"role": "user", "content": completion_prompt}], json_mode=True))
+            additional = completion.get("lessons", []) if isinstance(completion, dict) else []
+            if isinstance(additional, list):
+                lessons.extend(item for item in additional if isinstance(item, dict))
+        except HTTPException:
+            # Keep the useful draft if the provider cannot complete it. The
+            # requested minutes are still allocated across the lessons below.
+            pass
     for i, item in enumerate(lessons):
         if not isinstance(item, dict):
             raise HTTPException(502, "The lesson plan contains an invalid lesson.")
@@ -572,8 +593,15 @@ Topic: {req.topic}\nLanguage: {req.language}\nShort lessons needing repair: {jso
     # Enforce the duration split requested in the prompt. This keeps the
     # syllabus schedule and each lesson's spoken script budget aligned.
     lessons = lessons[:lesson_count]
-    for item, minute in zip(lessons, lesson_minutes):
+    allocated_minutes = lesson_minutes
+    if lessons and len(lessons) != lesson_count:
+        actual_count = len(lessons)
+        allocated_minutes = [req.minutes // actual_count + (1 if i < req.minutes % actual_count else 0)
+                             for i in range(actual_count)]
+    for item, minute in zip(lessons, allocated_minutes):
         item["minutes"] = minute
+    if sum(item["minutes"] for item in lessons) != req.minutes:
+        raise HTTPException(502, "The lesson plan could not preserve your selected total time. Please retry.")
     session_id, lessons = await asyncio.to_thread(store_syllabus, req, lessons)
     key_points = data.get("key_points") if isinstance(data.get("key_points"), list) else []
     key_points = [str(point)[:300] for point in key_points[:8] if isinstance(point, (str, int, float))]
