@@ -356,11 +356,22 @@ def store_syllabus(req: SyllabusRequest, lessons: list[dict[str, Any]]) -> tuple
     else:
         session = DB.update_session(session["id"], topic=req.topic, source_mode=req.source, level=req.level, language=req.language, goal=req.goal, minutes=req.minutes, state="syllabus") or session
 
-    selected_sources = DB.list_sources(session["id"])
-    existing_source_keys = {
-        (str(source.get("title") or "").strip().casefold(), str(source.get("url") or "").strip())
-        for source in selected_sources
+    all_sources = DB.list_sources(session["id"])
+    existing_by_key = {
+        (str(source.get("title") or "").strip().casefold(), str(source.get("url") or "").strip()): source
+        for source in all_sources
     }
+    requested_keys = {
+        (str(item.get("title") or item.get("name") or "Selected source").strip()[:300].casefold(),
+         str(item.get("url") or "").strip()[:2000])
+        for item in req.sources if isinstance(item, dict)
+    }
+    # The browser sends only the sources the learner checked. Keep the
+    # persisted selection in sync so excluded uploads cannot ground a lesson.
+    if req.sources:
+        for source in all_sources:
+            key = (str(source.get("title") or "").strip().casefold(), str(source.get("url") or "").strip())
+            DB.set_source_selected(source["id"], key in requested_keys)
     note_budget = 18_000
     for item in req.sources:
         if not isinstance(item, dict) or note_budget <= 0:
@@ -372,25 +383,54 @@ def store_syllabus(req: SyllabusRequest, lessons: list[dict[str, Any]]) -> tuple
         if kind not in {"notes", "web", "file", "topic"}:
             kind = "notes"
         key = (title.casefold(), url)
-        if not content.strip() or key in existing_source_keys:
+        if key in existing_by_key:
+            DB.set_source_selected(existing_by_key[key]["id"], True)
+            continue
+        if not content.strip():
             continue
         source = DB.create_source(session["id"], kind=kind, title=title, url=url,
                                   content=content, selected=True)
         DB.create_chunks(session["id"], source["id"], text_chunks(content))
-        existing_source_keys.add(key)
+        existing_by_key[key] = source
         note_budget -= len(content)
-    selected_sources = DB.list_sources(session["id"])
+    selected_sources = DB.list_sources(session["id"], selected_only=True)
     if req.notes.strip() and not selected_sources:
         source = DB.create_source(session["id"], kind="notes", title="Selected learning notes", content=req.notes[:18000], selected=True)
         DB.create_chunks(session["id"], source["id"], text_chunks(req.notes))
         selected_sources = [source]
-    chunk_ids = [chunk["id"] for chunk in DB.list_chunks(session["id"])]
+    selected_source_ids = {source["id"] for source in selected_sources}
     saved_lessons: list[dict[str, Any]] = []
     for index, item in enumerate(lessons):
+        evidence_query = " ".join([
+            item.get("title", ""), item.get("description", ""),
+            *[f"{step.get('heading', '')} {step.get('say', '')}" for step in item.get("steps", [])[:5]],
+        ])[:1400]
+        evidence_hits = DB.search_chunks(session["id"], evidence_query, limit=100) if evidence_query and selected_source_ids else []
+        evidence: list[dict[str, Any]] = []
+        source_chunk_ids: list[str] = []
+        source_counts: dict[str, int] = {}
+        for chunk in evidence_hits:
+            source_id = chunk.get("source_id")
+            if source_id not in selected_source_ids or source_counts.get(source_id, 0) >= 2:
+                continue
+            source = next((row for row in selected_sources if row["id"] == source_id), None)
+            if source is None:
+                continue
+            source_chunk_ids.append(chunk["id"])
+            evidence.append({
+                "chunk_id": chunk["id"], "source_id": source_id,
+                "title": source["title"], "url": source.get("url", ""),
+                "kind": source["kind"], "page_number": chunk.get("page_number"),
+                "quote": str(chunk.get("text") or "")[:520],
+            })
+            source_counts[source_id] = source_counts.get(source_id, 0) + 1
+            if len(evidence) >= 6:
+                break
         saved = DB.create_lesson(
             session["id"], title=item["title"], description=item["description"], minutes=item["minutes"],
-            goals=[item["description"]], source_chunk_ids=chunk_ids,
+            goals=[item["description"]], source_chunk_ids=source_chunk_ids,
             quiz=item.get("quiz"), position=index,
+            metadata={"source_ids": list(dict.fromkeys(row["source_id"] for row in evidence))},
         )
         beat_ids = []
         for position, step in enumerate(item["steps"]):
@@ -403,6 +443,7 @@ def store_syllabus(req: SyllabusRequest, lessons: list[dict[str, Any]]) -> tuple
             step["id"] = beat["id"]
         item["id"] = saved["id"]
         item["beat_ids"] = beat_ids
+        item["sources"] = evidence
         saved_lessons.append(item)
     return session["id"], saved_lessons
 
@@ -536,7 +577,7 @@ Topic: {req.topic}\nLanguage: {req.language}\nShort lessons needing repair: {jso
     session_id, lessons = await asyncio.to_thread(store_syllabus, req, lessons)
     key_points = data.get("key_points") if isinstance(data.get("key_points"), list) else []
     key_points = [str(point)[:300] for point in key_points[:8] if isinstance(point, (str, int, float))]
-    return {"session_id": session_id, "title": str(data.get("title") or req.topic)[:300], "overview": str(data.get("overview") or f"A guided introduction to {req.topic}, with examples and practice.")[:1600], "key_points": key_points, "lessons": lessons, "sources": [{"id": source["id"], "title": source["title"], "kind": source["kind"]} for source in DB.list_sources(session_id)]}
+    return {"session_id": session_id, "title": str(data.get("title") or req.topic)[:300], "overview": str(data.get("overview") or f"A guided introduction to {req.topic}, with examples and practice.")[:1600], "key_points": key_points, "lessons": lessons, "sources": [{"id": source["id"], "title": source["title"], "kind": source["kind"], "url": source.get("url", "")} for source in DB.list_sources(session_id, selected_only=True)]}
 
 
 @app.post("/api/syllabus/edit")

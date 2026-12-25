@@ -7,12 +7,12 @@
 
 I checked Google's current Gemini Notebook / NotebookLM documentation directly. The strongest product pattern is a source-first loop: search from a research question; show a title, why the source matches, and an openable link; let learners select sources; then ground chat and generated study artifacts in selected source passages with citations. Notes are also selectable sources and are included in Q&A and artifact generation. Mind maps let learners expand/collapse branches and ask about a selected node. Google's Learning Guide mode uses probing, open-ended questions to guide participation.
 
-Current Smashpaper already has the important starting pieces: topic-level queries, Tavily results, source selection, uploads and pasted notes, separate source records/chunks, structured lessons, and per-beat checks. It still passes all selected source text as one flat `notes` string to syllabus generation (`Smashpaper_v14.html:1506-1510`, `server/main.py:411-420`); cards show a title and source kind but no relevance explanation or citation preview (`Smashpaper_v14.html:1466-1488`); and every lesson receives every session chunk ID (`server/main.py:386-392`). Tutor answers don't return source passage citations, and saved tutor notes aren't currently a first-class source workflow.
+Current Smashpaper already has the important starting pieces: topic-level queries, Tavily results, source selection, uploads and pasted notes, separate source records/chunks, structured lessons, and per-beat checks. The generation prompt still flattens selected text into one `notes` string (`Smashpaper_v14.html:1506-1510`, `server/main.py:411-420`), but selected-source persistence and per-lesson passage matching are now implemented. Research cards now show source text previews, though they still lack a generated explanation of why each result matches the query. Tutor prompts now include the lesson passages and request `[S#]` citations; citation validity isn't checked yet, and saved tutor notes aren't a first-class source workflow.
 
 Recommended order:
 
 1. **Ground every answer and lesson in selected passages.** Retrieve a small set of relevant chunks per lesson/question, require claim-level `source_id`/`chunk_id` references, and render source chips that jump to the quoted passage. Show an explicit “general knowledge” label when a claim has no selected-source support. Acceptance: remove an unrelated source and it cannot appear in lesson evidence; click a citation and open the exact saved chunk.
-2. **Make research results explain themselves.** Add a one-sentence “why this source” field and a preview to each selectable result; preserve the source URL and content in the backend. Acceptance: the learner can inspect a result before selecting it; selected/unselected state and source identity survive syllabus creation/reload.
+2. **Make research results explain themselves.** Add a one-sentence “why this source” field to each selectable result; previews and source URLs are now visible/preserved. Acceptance: the learner can inspect a result before selecting it; selected/unselected state and source identity survive syllabus creation/reload.
 3. **Turn the lesson into a source-driven study guide.** Keep one structured source corpus, then generate lesson sequence, glossary, flashcards, quizzes with “why” explanations, and a topic map from it. Make each map node askable and each answer cite chunks. Acceptance: generated artifacts cite only selected sources and open their evidence.
 4. **Use a Learning Guide tutor.** Ask a short diagnostic question, give a hint, invite a prediction, and explain the answer with evidence instead of replying only with a lecture. Acceptance: learner can answer/ask follow-ups without the system prematurely advancing the beat; tutor uses selected source chunks.
 5. **Keep source review robust.** Treat Tavily query failures independently so usable results still display, add bounded retries for transient errors, and keep a stable research session identifier. Acceptance: one failed query does not blank the result list; source collection and lesson provenance are queryable from SQLite.
@@ -56,13 +56,13 @@ The running UI was also exercised against the local server: lesson generation, b
 - **Evidence:** `server/main.py` attempts a second model call for lessons with fewer than three beats and catches repair `HTTPException`; the final output path now validates the repaired lesson structure before persistence.
 - **Impact:** Before the follow-up fix, a failed repair could let the original short lesson survive. The current route rejects that result with HTTP 502.
 - **Status:** Fixed. After repair, the final response is checked for at least three non-empty, distinct teaching beats per lesson. If the model still omits or repeats beats, the backend fills only the missing progression beats from the lesson title, description, and topic instead of failing the entire syllabus. Each beat has a quick check.
-- **Response budget follow-up:** The five-minute default now asks for exactly three lessons and exactly three short beats per lesson, with compact checks and diagrams. This directly lowers JSON output size and should prevent Sarvam from truncating a simple topic like “AI.” The truncation error now says the lesson stopped early rather than incorrectly suggesting the user supplied too many notes.
+- **Response budget follow-up:** Lesson count follows the requested duration (five minutes currently creates two lessons allocated three and two minutes) and each lesson has at least three short teaching beats with compact checks and diagrams. This lowers JSON output size for simple topics like “AI.” The truncation error now says the lesson stopped early rather than incorrectly suggesting the user supplied too many notes.
 - **Speech duration follow-up:** Lesson count and minute allocation are now deterministic (a five-minute plan splits into two lessons of three and two minutes). The prompt targets about 110–125 spoken words per allocated minute, and Sarvam-105B JSON generation disables hidden reasoning so its 4096-token Starter response cap remains available for lesson content. In the classroom, a beat is acknowledged only after both its drawing and audio finish; starting the next beat no longer cancels the teacher mid-sentence.
 
-### P1 — WebSocket beat queue does not currently drive the classroom player
+### P1 — WebSocket beat queue and classroom playback need stronger recovery rules
 
 - **Evidence:** The WebSocket sends a `type: "beat"` event after queueing (`server/main.py:263-267`). The browser maps that event's beat ID to its lesson step and invokes `show(i)` for the matching step (`Smashpaper_v14.html:2322`).
-- **Status:** Partially fixed. The player consumes server beat order and keeps semantic board preparation in the client. It acknowledges after drawing completes; speech playback is not awaited, so voice and server progression can still race on unusually slow audio.
+- **Status:** Partially fixed. The player consumes server beat order and keeps semantic board preparation in the client. It now waits for drawing, teacher speech, and the learner’s answer to the beat check before acknowledging the beat. Stopping playback also releases a pending check.
 - **Remaining risk:** Reconnect/replay cursor recovery and authoritative rendering of board operations still need work.
 
 ### P1 — Persisted live state is read with the wrong casing after restart
@@ -78,12 +78,12 @@ The running UI was also exercised against the local server: lesson generation, b
 - **Impact:** Changes disappear after navigation/reload and stored lessons/beats remain stale.
 - **Improvement:** Include `session_id`, persist add/update/remove/reorder transactionally, regenerate or invalidate affected beats, and return canonical IDs and DB state.
 
-### P1 — Source attribution is lost when notes and web research are combined
+### P1 — Source attribution needs claim-level grounding
 
 - **Evidence:** The browser submits each selected source with title, URL, kind, and content (`Smashpaper_v14.html:1510`). `store_syllabus()` saves/chunks them independently (`server/main.py:354-380`).
-- **Impact:** For uploads combined with web research, the lesson prompt receives both, but SQLite can retain only the uploaded source/chunks. `source_chunk_ids` then cannot accurately show what grounded the lesson. Learners also cannot see trustworthy per-claim citations.
-- **Status:** Partially fixed. The syllabus request now carries selected source title, URL, kind, and content. The backend saves and chunks each selected source separately, within bounded per-source and total text limits, and lesson records reference session chunk IDs. Plain notes are still saved when a request includes source records with empty content.
-- **Remaining risk:** The generated classroom does not yet render clickable citations tied to individual claims; lesson chunk references are session-wide rather than filtered to exact used sources.
+- **Impact:** The lesson prompt receives selected source text, but earlier storage attached every session chunk to each lesson. Learners had no way to inspect supporting passages or separate selected from deselected sources.
+- **Status:** Partially fixed. The syllabus request carries selected source title, URL, kind, and content. The backend syncs selection state, saves/chunks sources separately, uses lexical search to attach relevant selected chunks to each lesson, and the classroom shows passage cards with safe web links. The research picker now shows a bounded text preview before source selection. The tutor prompt receives those passages and requests `[S#]` labels; citation correctness is not yet validated.
+- **Remaining risk:** Passage matching is lexical and source-level, not claim-level entailment. Tutor answers are asked to cite `[S#]` passages, but citations aren't checked against the selected evidence. Research result cards don't yet explain why each source matches the query.
 
 ### P1 — In-memory live state is single-process only and grows without cleanup
 
@@ -157,7 +157,7 @@ The running UI was also exercised against the local server: lesson generation, b
 - **Impact:** Review, testing, and safe changes are harder; API contract and provider logic remain coupled to UI orchestration.
 - **Improvement:** Split routes into ingest, research, lessons, live, and media routers; move provider adapters and persistence orchestration behind small service interfaces. Keep the UI file unchanged until API contracts stabilize.
 
-## Fifteen review tracks
+## Review tracks
 
 | # | Review scope | Main follow-up |
 |---:|---|---|
@@ -176,6 +176,7 @@ The running UI was also exercised against the local server: lesson generation, b
 | 13 | STT | Add Sarvam Realtime bridge; selected-language browser fallback |
 | 14 | Frontend/backend contracts | Server queue is not yet the UI playback source |
 | 15 | Release readiness | Add automated regression and single/multi-worker deployment notes |
+| 16 | Source-to-learning workflow | Improve source selection, passage previews, lesson grounding, and inspectable tutor evidence |
 
 ## Current official API guidance checked
 
