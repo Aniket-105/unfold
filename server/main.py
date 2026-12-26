@@ -255,6 +255,13 @@ async def live_session(websocket: WebSocket, session_id: str) -> None:
 
             try:
                 async with LIVE_LOCK:
+                    if event.get("type") == "beat_done":
+                        current_beat = queue.current
+                        acknowledged_id = str(event.get("beat_id") or "")
+                        if current_beat is None or acknowledged_id != current_beat.id:
+                            # Ignore duplicates and out-of-order acknowledgements;
+                            # they must never advance a later beat in the queue.
+                            continue
                     result = live.handle_event(event)
                     await asyncio.to_thread(DB.set_session_state, session_id, live.state.value,
                                             turn_id=str(live.turn_id), current_lesson_id=live.lesson_id,

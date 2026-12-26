@@ -66,6 +66,7 @@ The running UI was also exercised against the local server: lesson generation, b
 - **Evidence:** The WebSocket sends a `type: "beat"` event after queueing (`server/main.py:263-267`). The browser maps that event's beat ID to its lesson step and invokes `show(i)` for the matching step (`Smashpaper_v14.html:2322`).
 - **Status:** Partially fixed. The player consumes server beat order and keeps semantic board preparation in the client. It now waits for drawing, teacher speech, and the learner’s answer to the beat check before acknowledging the beat. Stopping playback also releases a pending check.
 - **Remaining risk:** Reconnect/replay cursor recovery and authoritative rendering of board operations still need work.
+- **Acknowledgement guard:** The server now advances only when `beat_done` names the current queue beat. Duplicate or out-of-order acknowledgements are ignored so they cannot skip ahead.
 
 ### P1 — Persisted live state is read with the wrong casing after restart
 
