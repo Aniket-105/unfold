@@ -1269,6 +1269,6 @@ async def upload(file: UploadFile = File(...), language: str = Form(default="en-
 
 @app.get("/")
 async def home() -> FileResponse:
-    return FileResponse(ROOT / "Smashpaper_v14.html")
+    return FileResponse(ROOT / "index.html")
 
 
