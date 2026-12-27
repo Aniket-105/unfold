@@ -55,6 +55,8 @@ import textwrap
 from dataclasses import dataclass, field
 from typing import Any, Iterable
 
+from . import diagrams
+
 __all__ = [
     "BOARD_WIDTH",
     "BOARD_HEIGHT",
@@ -138,7 +140,7 @@ MAX_TEXT_LENGTH = 100
 MAX_TABLE_ROWS = 6
 MAX_TABLE_COLS = 5
 MAX_CURVE_POINTS = 33
-MAX_SKETCH_SHAPES = 40
+MAX_SKETCH_SHAPES = 80
 MAX_SKETCH_POINTS = 40
 MIN_FONT_SIZE = 16
 MAX_FONT_SIZE = 54
@@ -731,6 +733,19 @@ def _sketch_numbers(value: Any, count: int) -> list[float] | None:
     return [max(0.0, min(100.0, number)) for number in numbers]
 
 
+def _smooth(points: list) -> list:
+    """Catmull-Rom spline through ``points``."""
+    ext = [points[0]] + points + [points[-1]]
+    out = [points[0]]
+    for i in range(1, len(ext) - 2):
+        p0, p1, p2, p3 = ext[i - 1], ext[i], ext[i + 1], ext[i + 2]
+        for step in range(1, 7):
+            t = step / 6
+            out.append([0.5 * (2 * p1[k] + (p2[k] - p0[k]) * t + (2 * p0[k] - 5 * p1[k] + 4 * p2[k] - p3[k]) * t * t
+                               + (3 * p1[k] - p0[k] - 3 * p2[k] + p3[k]) * t * t * t) for k in (0, 1)])
+    return out
+
+
 def _parse_sketch(raw: Any) -> tuple[list[tuple[str, Any, str | None]], int]:
     """Return the usable (kind, data, color) shapes and how many were dropped."""
     if not isinstance(raw, list):
@@ -753,6 +768,22 @@ def _parse_sketch(raw: Any) -> tuple[list[tuple[str, Any, str | None]], int]:
                 values = _sketch_numbers(item["oval"], 4)
                 if values and values[2] > 0 and values[3] > 0:
                     shape = ("oval", values, color)
+            elif "rect" in item:
+                values = _sketch_numbers(item["rect"], 4)
+                if values and values[2] > 0 and values[3] > 0:
+                    x, y, w, h = values
+                    shape = ("line", [[x, y], [x + w, y], [x + w, y + h], [x, y + h], [x, y]], color)
+            elif "arc" in item:  # [cx, cy, rx, ry, start degrees, end degrees], clockwise from 3 o'clock
+                values = _sketch_numbers(item["arc"], 6)
+                if values and values[2] > 0 and values[3] > 0:
+                    cx, cy, rx, ry, start, end = values
+                    steps = 20
+                    angles = [math.radians(start + (end - start) * i / steps) for i in range(steps + 1)]
+                    shape = ("line", [[cx + rx * math.cos(a), cy + ry * math.sin(a)] for a in angles], color)
+            elif isinstance(item.get("curve"), list):  # smooth line through the points
+                points = [_sketch_numbers(p, 2) for p in item["curve"][:MAX_SKETCH_POINTS]]
+                if len(points) >= 3 and all(points):
+                    shape = ("line", _smooth(points), color)
             elif "label" in item:
                 value = item["label"]
                 if isinstance(value, list) and len(value) >= 3:
@@ -2631,8 +2662,189 @@ def layout_actions(actions: Any, strict: bool = False, width: float | None = Non
     raises :class:`LayoutError` instead.
     """
     board_w, board_h = _board_size_from(width, height, options)
+    routed = _layout_diagrams(actions, board_w, board_h, bool(strict))
+    if routed is not None:
+        return routed
     engine = _Engine(board_w, board_h, strict=bool(strict))
-    return engine.process(actions)
+    result = engine.process(_auto_colors(actions))
+    for op in result:
+        if op["t"] == "rect" and op.get("c") != "white":
+            op["tint"] = True
+    return result
+
+
+# --------------------------------------------------------------------------
+# Diagram boards (server/lesson/diagrams)
+# --------------------------------------------------------------------------
+
+MAX_DIAGRAM_OPS = 1400
+MAX_DIAGRAMS = 3
+
+
+def _as_diagram(action: Any) -> dict[str, Any] | None:
+    """The diagram spec inside an action, if it is one."""
+    if not isinstance(action, dict):
+        return None
+    name = str(action.get("type") or action.get("kind") or "").strip().lower().replace("_", "-")
+    if name == "diagram":
+        inner = action.get("spec") if isinstance(action.get("spec"), dict) else {}
+        spec = {**{k: v for k, v in action.items() if k not in ("type", "spec")}, **inner}
+        if spec.get("kind") == "diagram" or "kind" not in spec:
+            spec["kind"] = spec.get("diagram") or ("preset" if spec.get("name") else None)
+        return spec
+    # models often write the diagram kind straight into "type"
+    if normalize_kind(name) is None and diagrams.kind_of(name):
+        return {**action, "kind": name}
+    return None
+
+
+def _flow_as_graph(actions: list[Any]) -> dict[str, Any] | None:
+    """A large box-and-arrow board is laid out far better by the graph renderer."""
+    nodes, edges, extra = [], [], []
+    for action in actions:
+        if not isinstance(action, dict):
+            return None
+        verb = str(action.get("do") or action.get("action") or "add").lower()
+        kind = normalize_kind(action.get("type") or action.get("kind"))
+        if verb == "connect":
+            edges.append({"from": action.get("from"), "to": action.get("to"),
+                          "label": action.get("label") or action.get("text") or ""})
+        elif verb == "add" and kind in ("box", "decision", "terminator", "io") and action.get("id"):
+            nodes.append({"id": str(action["id"]), "text": action.get("text") or action.get("label"),
+                          "shape": kind, "color": action.get("color")})
+        elif verb == "add" and normalize_slot(action.get("slot")) in ("title", "footer"):
+            extra.append(action)
+        else:
+            return None
+    ids = {n["id"] for n in nodes}
+    if len(nodes) < 6 or len(edges) < 5 or any(str(e["from"]) not in ids or str(e["to"]) not in ids for e in edges):
+        return None
+    return {"graph": {"kind": "graph", "nodes": nodes, "edges": edges}, "extra": extra}
+
+
+def _layout_diagrams(actions: Any, width: float, height: float, strict: bool) -> LayoutResult | None:
+    items, error = _extract_actions(actions)
+    if error is not None or not items:
+        return None
+    items = items[:MAX_ACTIONS]
+    found = [(i, spec) for i, spec in ((i, _as_diagram(a)) for i, a in enumerate(items)) if spec is not None]
+    if found:
+        others = [a for i, a in enumerate(items) if i not in {i for i, _ in found}]
+    else:
+        flow = _flow_as_graph(items)
+        if flow is None:
+            return None
+        found, others = [(0, flow["graph"])], flow["extra"]
+
+    errors: list[dict[str, Any]] = []
+    warnings: list[dict[str, Any]] = []
+
+    def report(bucket, index, code, message):
+        bucket.append({"index": index, "action_index": index, "code": code, "message": message})
+        if strict and bucket is errors:
+            raise LayoutError(code, message, index)
+
+    title, captions = "", []
+    for action in others:
+        if not isinstance(action, dict):
+            continue
+        text = _coerce_text(_first_present(action, ("text", "label", "value"))[1]) or ""
+        slot = normalize_slot(action.get("slot"))
+        if text and slot == "title" and not title:
+            title = text
+        elif text and normalize_kind(action.get("type") or action.get("kind")) in ("text", "formula"):
+            captions.append(text)
+        else:
+            report(warnings, None, "ignored_beside_diagram", "Only title and caption text can share a board with a diagram.")
+
+    built = []
+    for index, spec in found[:MAX_DIAGRAMS]:
+        try:
+            sheet, notes, own_title = diagrams.build(spec)
+        except diagrams.DiagramError as exc:
+            report(errors, index, "invalid_diagram", str(exc))
+            continue
+        except LayoutError:
+            raise
+        except Exception as exc:  # a malformed spec must never sink the beat
+            report(errors, index, "invalid_diagram", f"Diagram could not be drawn ({exc.__class__.__name__}).")
+            continue
+        for note in notes:
+            report(warnings, index, "diagram_note", note)
+        built.append((index, sheet, own_title))
+    if len(found) > MAX_DIAGRAMS:
+        report(warnings, None, "too_many_diagrams", f"Only {MAX_DIAGRAMS} diagrams fit on one board.")
+
+    ops: list[dict[str, Any]] = []
+    sx, sy = width / BOARD_WIDTH, height / BOARD_HEIGHT
+    top, bottom = 10.0, BOARD_HEIGHT - 10.0
+    if not title and len(built) == 1:
+        title = built[0][2]
+
+    def heading(text, y, size, ink):
+        text, size, _ = _fit_single_line(text, 960, size)
+        ops.append({"t": "text", "x": 500.0, "y": y, "text": text, "c": ink, "size": size, "center": True})
+
+    if built and title:
+        heading(title, 38, 30, "yellow")
+        top = 52.0
+    if built and captions:
+        for i, text in enumerate(captions[:2]):
+            heading(text, BOARD_HEIGHT - 14 - 26 * (len(captions[:2]) - 1 - i), 20, "white")
+        bottom -= 26 * len(captions[:2]) + 8
+
+    components: dict[str, Any] = {}
+    count = len(built)
+    for n, (index, sheet, _) in enumerate(built):
+        left, up, right, down = sheet.bounds()
+        # side by side for tall pictures, stacked for wide ones
+        stacked = count > 1 and all((b[1].bounds()[2] - b[1].bounds()[0]) > 1.8 * (b[1].bounds()[3] - b[1].bounds()[1])
+                                    for b in built)
+        if stacked:
+            cell = (bottom - top) / count
+            rect = (12.0, top + n * cell, BOARD_WIDTH - 24.0, cell - 8)
+        else:
+            cell = (BOARD_WIDTH - 24.0) / max(count, 1)
+            rect = (12.0 + n * cell, top, cell - (10 if count > 1 else 0), bottom - top)
+        part, scale = sheet.fit(*rect)
+        if scale < 0.55:
+            report(warnings, index, "diagram_small", "This diagram is dense; tap the board to enlarge it.")
+        ops.extend(part)
+        components[f"diagram{n + 1}"] = {"id": f"diagram{n + 1}", "type": "diagram",
+                                         "rect": {"x": rect[0], "y": rect[1], "w": rect[2], "h": rect[3]}}
+    if len(ops) > MAX_DIAGRAM_OPS:
+        report(errors, None, "too_many_ops", "This diagram is too large; split it into two boards.")
+        ops = ops[:MAX_DIAGRAM_OPS]
+    if sx != 1 or sy != 1:
+        for op in ops:
+            if "pts" in op:
+                op["pts"] = [[_round(x * sx), _round(y * sy)] for x, y in op["pts"]]
+            else:
+                op["x"], op["y"] = _round(op["x"] * sx), _round(op["y"] * sy)
+    return LayoutResult(ops, errors, warnings, components, width, height)
+
+
+def _auto_colors(payload: Any) -> Any:
+    """Colour whatever the model left plain, so it need not spend tokens on style."""
+    items, error = _extract_actions(payload)
+    if error is not None or items is None:
+        return payload
+    palette = ("blue", "green", "pink", "orange", "yellow")
+    out, boxes = [], 0
+    for action in items:
+        if isinstance(action, dict):
+            kind = normalize_kind(action.get("type") or action.get("kind"))
+            if kind in ("box", "decision", "terminator", "io") and not action.get("color"):
+                action = {**action, "color": palette[boxes % 5]}
+                boxes += 1
+            elif kind == "sketch" and isinstance(action.get("shapes"), list):
+                shapes = action["shapes"]
+                if not any(isinstance(s, dict) and s.get("color") for s in shapes):
+                    action = {**action, "shapes": [
+                        {**s, "color": palette[i % 5]} if isinstance(s, dict) and "label" not in s else s
+                        for i, s in enumerate(shapes)]}
+        out.append(action)
+    return out
 
 
 def validate_actions(actions: Any, strict: bool = False, width: float | None = None,

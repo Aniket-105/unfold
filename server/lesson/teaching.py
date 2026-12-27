@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import re
 from typing import Any, Awaitable, Callable
 
@@ -14,6 +15,13 @@ WORDS_PER_MINUTE = 180
 MAX_WORD_GAP = 60
 MIN_USABLE_WORDS = 40
 SKETCH_COUNTS = {"simple": 3, "medium": 2, "detailed": 1}
+
+
+def _setting(name: str, default: int, highest: int) -> int:
+    try:
+        return max(1, min(highest, int(os.environ.get(name) or default)))
+    except ValueError:
+        return default
 
 
 def _words(text: str) -> int:
@@ -272,7 +280,7 @@ No other preamble or JSON."""
     # Minutes have fixed topics and do not depend on prior generated prose.
     # Bound requests so Sarvam can work on several minutes at once without
     # flooding the shared model quota. gather() below preserves lesson order.
-    limit = asyncio.Semaphore(3)
+    limit = asyncio.Semaphore(_setting("LESSON_PARALLEL", 3, 8))
 
     async def write_minute(index: int) -> list[dict[str, Any]]:
         minute = plan[index]
@@ -433,36 +441,44 @@ Include every requested minute, without adding another."""
             } for part in parts]
         return output if any(item is not None for item in output) else None
 
-    # Keep one minute per completion for reliable word counts, but run up to
-    # three independent minutes at once. gather() returns results in request
-    # order, so teaching flow and minute_index remain deterministic.
-    async def write_segment(index: int) -> list[dict[str, Any]]:
+    # Every call repeats the plan, research and notes, so writing several minutes
+    # per call saves those tokens. Other languages need more tokens per word, so
+    # they stay at one minute per call to avoid cut-off answers.
+    per_call = _setting("LESSON_MINUTES_PER_CALL", 2 if str(req.language).strip().lower() == "english" else 1, 3)
+
+    async def write_group(indices: list[int]) -> list[Any]:
+        """Segments (or the exception) for consecutive minutes, in order."""
         async with limit:
             if on_progress:
-                await on_progress({"type": "status", "stage": "minute_start",
-                                   "index": index + 1, "topic": plan[index]["topic"]})
-            batch = await write_batch(index, index + 1)
-        if batch and batch[0] is not None:
-            segment = batch[0]
-        else:
-            segment = await write_minute(index)
-        if on_progress:
-            await on_progress({"type": "status", "stage": "minute_done",
-                               "index": index + 1, "topic": plan[index]["topic"],
-                               "words": sum(_words(str(part.get("say") or "")) for part in segment),
-                               "sketches": len(segment)})
-        return segment
+                for index in indices:
+                    await on_progress({"type": "status", "stage": "minute_start",
+                                       "index": index + 1, "topic": plan[index]["topic"]})
+            batch = await write_batch(indices[0], indices[-1] + 1)
 
-    results = await asyncio.gather(
-        *(write_segment(index) for index in range(req.minutes)),
-        return_exceptions=True,
-    )
+        async def finish(offset: int, index: int) -> list[dict[str, Any]]:
+            # Only a minute the shared call did not deliver is asked for again.
+            segment = batch[offset] if batch and batch[offset] is not None else await write_minute(index)
+            if on_progress:
+                await on_progress({"type": "status", "stage": "minute_done",
+                                   "index": index + 1, "topic": plan[index]["topic"],
+                                   "words": sum(_words(str(part.get("say") or "")) for part in segment),
+                                   "sketches": len(segment)})
+            return segment
+
+        return await asyncio.gather(*(finish(o, i) for o, i in enumerate(indices)), return_exceptions=True)
+
+    numbers = list(range(req.minutes))
+    groups = await asyncio.gather(*(write_group(numbers[i:i + per_call]) for i in range(0, req.minutes, per_call)))
+    results = [segment for group in groups for segment in group]
     # Do not throw away every finished minute because one hit a busy provider.
     # Give each failed minute one more try, alone, after the others are done.
     for index, result in enumerate(results):
         if isinstance(result, HTTPException) and result.status_code in {429, 502, 504}:
             await asyncio.sleep(5)
-            results[index] = await write_segment(index)
+            result = (await write_group([index]))[0]
+            if isinstance(result, BaseException):
+                raise result
+            results[index] = result
         elif isinstance(result, BaseException):
             raise result
     segments = results
@@ -472,5 +488,6 @@ Include every requested minute, without adding another."""
         "title": str(outline.get("title") or req.topic)[:160],
         "description": str(outline.get("description") or req.topic)[:500],
         "minutes": req.minutes, "steps": steps, "paragraphs": paragraphs,
+        "topics": [minute["topic"] for minute in plan],
         "script_version": 2, "quiz": normalize_quiz(outline.get("quiz")),
     }
