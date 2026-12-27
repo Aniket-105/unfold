@@ -1980,18 +1980,18 @@ class LiveSession:
         # Any other floor state: mic audio means the student is speaking.
         if end_of_speech:
             # One-shot utterance (start+final in a single message).
-            if self._state in (SessionState.TEACHING, SessionState.ANSWERING, SessionState.RESUMING):
+            previous_state = self._state
+            was_teaching = previous_state is SessionState.TEACHING
+            if previous_state in (SessionState.TEACHING, SessionState.RESUMING):
                 self._snapshot_interrupted(ev)
-            if self._state is SessionState.ANSWERING:
-                self.next_turn()
-            else:
-                self._state = SessionState.ANSWERING
-                self.next_turn()
+            self._state = SessionState.ANSWERING
+            self.next_turn()
             self._pending_question = None
             final_text = transcript or self._interim_transcript
             self._last_transcript = final_text
             self._interim_transcript = None
-            return "answer", self._state is not SessionState.TEACHING, final_text, []
+            outbound = [self.stop_audio_envelope("interrupt")] if was_teaching else []
+            return "answer", not was_teaching, final_text, outbound
 
         if transcript:
             self._interim_transcript = transcript
@@ -2020,6 +2020,8 @@ class LiveSession:
                 "turn_id": self._turn_id,
             }
         )
+        if len(self.chats) > 200:
+            del self.chats[:-200]
         explicit = bool(ev.replying_to_teacher)
         if self._state is SessionState.WAITING:
             return self._begin_answering_locked(text)
@@ -2103,8 +2105,12 @@ class LiveSession:
                 "routing": routing,
             }
         )
-        if event is not None:
+        if len(self.history) > 500:
+            del self.history[:-500]
+        if event is not None and not isinstance(event, AudioEvent):
             self.events.append(event)
+            if len(self.events) > 200:
+                del self.events[:-200]
         return HandleResult(
             session_id=self._session_id,
             state=self._state,

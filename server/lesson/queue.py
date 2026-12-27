@@ -895,12 +895,12 @@ class BeatQueue:
         """
         if self._tags_stale(session_id, turn_id):
             return None
-        interrupted = self._interrupted_beat()
-        if interrupted is not None:
-            return self.transition(interrupted.id, BeatStatus.PLAYING)
         playing = self.current
         if playing is not None and playing.status is BeatStatus.PLAYING:
             raise ValueError(f"Beat {playing.id!r} is already playing; complete it first.")
+        interrupted = self._interrupted_beat()
+        if interrupted is not None:
+            return self.transition(interrupted.id, BeatStatus.PLAYING)
         nxt = self.peek_ready()
         if nxt is None:
             return None
@@ -984,7 +984,7 @@ class BeatQueue:
             beat = self.current
             if beat is None:
                 return None
-        if beat.status not in (BeatStatus.PLAYING, BeatStatus.READY, BeatStatus.INTERRUPTED):
+        if beat.status not in (BeatStatus.PLAYING, BeatStatus.INTERRUPTED):
             raise ValueError(f"Beat {beat.id!r} is {beat.status.value}; only a playing beat can be interrupted.")
 
         drawing_index = _non_negative_int("drawing_index", drawing_index)
@@ -1051,6 +1051,9 @@ class BeatQueue:
                     return known
                 raise ValueError(f"Beat {beat_id!r} is {known.status.value}; nothing to resume.")
             return None
+        playing = self.current
+        if playing is not None and playing.status is BeatStatus.PLAYING and playing.id != beat.id:
+            raise ValueError(f"Beat {playing.id!r} is already playing; complete it first.")
         if drawing_index is not None:
             beat.drawing_index = _non_negative_int("drawing_index", drawing_index)
         if audio_position_ms is not None:

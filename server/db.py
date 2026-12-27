@@ -47,6 +47,7 @@ from __future__ import annotations
 
 import json
 import math
+import logging
 import re
 import sqlite3
 import threading
@@ -472,15 +473,19 @@ def _message_dict(row: sqlite3.Row | None) -> dict[str, Any] | None:
     return _decode(row, _MESSAGE_JSON)
 
 
+_SCHEMA_NAMES = {
+    statement.split("IF NOT EXISTS", 1)[1].split()[0] for statement in _SCHEMA_STATEMENTS
+} | {"chunks_fts"}
+
+
 def _ensure_schema(conn: sqlite3.Connection) -> None:
     if conn.row_factory is None:
         conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON")
-    exists = conn.execute(
-        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?",
-        ("sessions",),
-    ).fetchone()
-    if exists:
+    # Skip only when every table and index is present, so that databases made
+    # by older versions get whatever they are missing.
+    present = {row[0] for row in conn.execute("SELECT name FROM sqlite_master")}
+    if _SCHEMA_NAMES <= present:
         return
     for statement in _SCHEMA_STATEMENTS:
         conn.execute(statement)
@@ -494,8 +499,8 @@ def _ensure_schema(conn: sqlite3.Connection) -> None:
 def _fts_execute(conn: sqlite3.Connection, sql: str, params: tuple[Any, ...]) -> None:
     try:
         conn.execute(sql, params)
-    except sqlite3.Error:
-        pass
+    except sqlite3.Error as exc:
+        logging.getLogger(__name__).warning("chunks_fts update failed: %s", exc)
 
 
 def _fts_available(conn: sqlite3.Connection) -> bool:

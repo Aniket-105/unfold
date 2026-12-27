@@ -464,11 +464,7 @@ def _clean_str_list(
         text = _coerce_text(value)
         candidates = text.splitlines() if (split_lines and "\n" in text) else [text]
     else:
-        candidates = []
-        for item in value:
-            candidates.append(item)
-            if len(candidates) >= max_items:
-                break
+        candidates = list(value)
     out: list[str] = []
     seen: set[str] = set()
     for item in candidates:
@@ -1462,20 +1458,24 @@ def parse_brief(
     explicit_minutes = minutes if minutes is not None else duration
     if explicit_level is not None:
         final_level = _canonical_level(explicit_level)
-    elif _first_field(data, _LEVEL_KEYS) is not None:
-        final_level = _canonical_level(_first_field(data, _LEVEL_KEYS))
     elif setup_obj is not None:
         final_level = resolved["level"]
+    elif _first_field(data, _LEVEL_KEYS) is not None:
+        final_level = _canonical_level(_first_field(data, _LEVEL_KEYS))
     else:
         final_level = resolved["level"]
     if explicit_language is not None:
         final_language = _canonical_language(explicit_language)
+    elif setup_obj is not None:
+        final_language = resolved["language"]
     elif _first_field(data, _LANGUAGE_KEYS) is not None:
         final_language = _canonical_language(_first_field(data, _LANGUAGE_KEYS))
     else:
         final_language = resolved["language"]
     if explicit_goal is not None:
         final_goal = _canonical_goal(explicit_goal)
+    elif setup_obj is not None:
+        final_goal = resolved["goal"]
     elif _first_field(data, _GOAL_KEYS) is not None:
         final_goal = _canonical_goal(_first_field(data, _GOAL_KEYS))
     else:
@@ -2442,26 +2442,30 @@ def format_chunks_for_planner(
         labels: list[str] = []
         item_id = _item_id(chunk)
         if item_id:
-            labels.append(f"id {item_id}")
+            labels.append(f"id {sanitize_untrusted_text(_clean_single_line(item_id, 120)).replace(']', '')}")
         source_id = _item_source_id(chunk)
         if source_id:
-            labels.append(f"source {source_id}")
+            labels.append(f"source {sanitize_untrusted_text(_clean_single_line(source_id, 120)).replace(']', '')}")
         position = _first_field(chunk, ("position",))
         page = _first_field(chunk, ("page_number", "page"))
         if page is not None and _clean_single_line(page, 20):
-            labels.append(f"page {page}")
+            labels.append(f"page {sanitize_untrusted_text(_clean_single_line(page, 20)).replace(']', '')}")
         elif position is not None and _clean_single_line(position, 20):
-            labels.append(f"position {position}")
+            labels.append(f"position {sanitize_untrusted_text(_clean_single_line(position, 20)).replace(']', '')}")
         title = _clean_single_line(_first_field(chunk, ("title", "name")), 200)
         if title:
-            labels.append(title)
+            labels.append(sanitize_untrusted_text(title).replace("]", ""))
         label = f"[{', '.join(labels)}] " if labels else ""
         blocks.append(label + text)
     joined = "\n\n".join(blocks)
+    if budget is not None and untrusted and joined:
+        overhead = len(UNTRUSTED_START) + len(UNTRUSTED_END) + 2
+        inner_budget = max(0, budget - overhead)
+        joined = joined[:inner_budget] if inner_budget > 0 else ""
+    elif budget is not None:
+        joined = joined[:budget]
     if untrusted:
         joined = f"{UNTRUSTED_START}\n{joined}\n{UNTRUSTED_END}" if joined else ""
-    if budget is not None:
-        joined = joined[:budget]
     return joined
 
 

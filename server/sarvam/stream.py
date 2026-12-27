@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import codecs
 import json
+import re
 from collections.abc import AsyncIterator, Mapping, Sequence
 from contextlib import AsyncExitStack
 from typing import Any
@@ -281,63 +282,105 @@ async def stream_chat_completions(
         ) as response:
             if _is_error_response(response):
                 raise await _error_from_response(response)
-            if hasattr(response, "aiter_lines"):
-                lines: AsyncIterator[Any] = response.aiter_lines()
+            if hasattr(response, "aiter_bytes"):
+                lines: AsyncIterator[Any] = _decode_byte_lines(response.aiter_bytes())
             else:
-                lines = _decode_byte_lines(response.aiter_bytes())
+                lines = response.aiter_lines()
 
             pending_event = ""
+            pending_data: list[str] = []
             try:
                 async for chunk in lines:
                     if isinstance(chunk, (bytes, bytearray)):
                         text = bytes(chunk).decode("utf-8", errors="replace")
                     else:
                         text = str(chunk)
-                    for line in text.splitlines():
+                    # Split only on SSE line endings (\r\n, \r, \n) so Unicode
+                    # separators (\u2028, \u2029, etc.) inside JSON payloads stay intact.
+                    for line in re.split(r"\r\n|\r|\n", text):
                         stripped = line.strip()
                         if not stripped:
-                            pending_event = ""
+                            if pending_data:
+                                data = "\n".join(pending_data)
+                                event = pending_event
+                                pending_data = []
+                                pending_event = ""
+                                if data == _DONE:
+                                    return
+                                try:
+                                    payload = json.loads(data)
+                                except ValueError as exc:
+                                    message = (
+                                        data
+                                        if event == "error"
+                                        else "Received malformed SSE data from Sarvam."
+                                    )
+                                    raise SarvamStreamError(message, raw=data) from exc
+                                if event == "error":
+                                    raise _provider_error(
+                                        payload,
+                                        raw=data,
+                                        fallback="Sarvam stream reported an error.",
+                                    )
+                                if not isinstance(payload, Mapping):
+                                    raise SarvamStreamError(
+                                        "Sarvam sent a non-object streaming event.",
+                                        payload=payload,
+                                        raw=data,
+                                    )
+                                if payload.get("error"):
+                                    raise _provider_error(payload, raw=data)
+                                for fragment in _extract_content(payload):
+                                    yield fragment
+                            else:
+                                pending_event = ""
                             continue
                         if stripped.startswith(":"):
                             continue
                         if stripped.startswith("event:"):
                             pending_event = stripped[len("event:") :].strip().lower()
                             continue
-                        if stripped.startswith("data:"):
-                            data = stripped[len("data:") :].strip()
-                        else:
-                            data = stripped
-                        if not data:
+                        if stripped.startswith("id:") or stripped.startswith("retry:"):
                             continue
-                        if data == _DONE:
-                            return
-                        try:
-                            payload = json.loads(data)
-                        except ValueError as exc:
-                            message = (
-                                data
-                                if pending_event == "error"
-                                else "Received malformed SSE data from Sarvam."
-                            )
-                            raise SarvamStreamError(message, raw=data) from exc
-                        event = pending_event
-                        pending_event = ""
-                        if event == "error":
-                            raise _provider_error(
-                                payload,
-                                raw=data,
-                                fallback="Sarvam stream reported an error.",
-                            )
-                        if not isinstance(payload, Mapping):
-                            raise SarvamStreamError(
-                                "Sarvam sent a non-object streaming event.",
-                                payload=payload,
-                                raw=data,
-                            )
-                        if payload.get("error"):
-                            raise _provider_error(payload, raw=data)
-                        for fragment in _extract_content(payload):
-                            yield fragment
+                        if stripped.startswith("data:"):
+                            value = line[line.index(":") + 1 :]
+                            if value.startswith(" "):
+                                value = value[1:]
+                            pending_data.append(value)
+                            continue
+                        # Non-SSE fallback line (raw JSON chunk)
+                        pending_data.append(stripped)
+                if pending_data:
+                    data = "\n".join(pending_data)
+                    event = pending_event
+                    pending_data = []
+                    if data == _DONE:
+                        return
+                    try:
+                        payload = json.loads(data)
+                    except ValueError as exc:
+                        message = (
+                            data
+                            if event == "error"
+                            else "Received malformed SSE data from Sarvam."
+                        )
+                        raise SarvamStreamError(message, raw=data) from exc
+                    if event == "error":
+                        raise _provider_error(
+                            payload,
+                            raw=data,
+                            fallback="Sarvam stream reported an error.",
+                        )
+                    if not isinstance(payload, Mapping):
+                        raise SarvamStreamError(
+                            "Sarvam sent a non-object streaming event.",
+                            payload=payload,
+                            raw=data,
+                        )
+                    if payload.get("error"):
+                        raise _provider_error(payload, raw=data)
+                    for fragment in _extract_content(payload):
+                        yield fragment
             finally:
                 close_lines = getattr(lines, "aclose", None)
                 if callable(close_lines):

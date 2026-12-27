@@ -1,0 +1,9 @@
+{"board": [
+  {"do": "add", "id": "thing", "type": "sketch", "slot": "center", "text": "Rocket",
+   "shapes": [
+     {"line": [[50,5],[65,30],[65,75],[35,75],[35,30],[50,5]]},
+     {"circle": [50,40,8], "color": "blue"},
+     {"oval": [50,82,10,8], "color": "orange"},
+     {"label": [82,40,"window"]}
+   ]}
+]}

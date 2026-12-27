@@ -114,6 +114,9 @@ COMPONENT_KINDS = (
     "text",
     "formula",
     "box",
+    "decision",
+    "terminator",
+    "io",
     "arrow",
     "axes",
     "curve",
@@ -121,6 +124,8 @@ COMPONENT_KINDS = (
     "resistor",
     "wire",
     "table",
+    "illustration",
+    "sketch",
 )
 COMPONENT_TYPES = COMPONENT_KINDS
 SUPPORTED_TYPES = COMPONENT_KINDS
@@ -133,6 +138,8 @@ MAX_TEXT_LENGTH = 100
 MAX_TABLE_ROWS = 6
 MAX_TABLE_COLS = 5
 MAX_CURVE_POINTS = 33
+MAX_SKETCH_SHAPES = 40
+MAX_SKETCH_POINTS = 40
 MIN_FONT_SIZE = 16
 MAX_FONT_SIZE = 54
 # Painter convention (see fit_board_ops in server/main.py).
@@ -468,6 +475,8 @@ _KIND_ALIASES: dict[str, str] = {
     "formula-text": "formula",
     "rectangle": "box", "square": "box", "node": "box", "block": "box",
     "panel": "box", "card": "box",
+    "diamond": "decision", "condition": "decision", "oval": "terminator",
+    "start-end": "terminator", "parallelogram": "io",
     "axis": "axes", "graph": "axes", "coordinate-system": "axes",
     "plot": "curve", "sine": "curve", "sin": "curve", "wave": "curve",
     "waveform": "curve", "function": "curve",
@@ -502,11 +511,15 @@ _VERB_ALIASES: dict[str, str] = {
 
 _NAMED_SIZES = {"small": 22, "medium": 28, "normal": 28, "large": 36, "title": 40, "heading": 40, "x-large": 44}
 _KIND_FONT = {"text": 28, "formula": 32, "box": 28, "arrow": 24, "axes": 24,
-              "curve": 24, "battery": 24, "resistor": 24, "wire": 24, "table": 22}
+              "curve": 24, "battery": 24, "resistor": 24, "wire": 24, "table": 22,
+              "decision": 24, "terminator": 24, "io": 24, "illustration": 20,
+              "sketch": 22}
 _KIND_SIZES: dict[str, tuple[float, float]] = {
+    "decision": (280, 150), "terminator": (240, 90), "io": (260, 110),
     "text": (280, 56), "formula": (320, 72), "box": (260, 120), "arrow": (200, 64),
     "axes": (340, 260), "curve": (340, 220), "battery": (180, 110),
     "resistor": (200, 90), "wire": (240, 48), "table": (380, 200),
+    "illustration": (260, 150), "sketch": (400, 300),
 }
 # Which text-ish field carries an add action's primary/companion text, in order.
 _TEXT_FIELDS = {
@@ -515,6 +528,8 @@ _TEXT_FIELDS = {
     "box": ("text", "label", "title", "caption", "value"),
     "table": ("title", "caption", "text", "label"),
     "axes": ("title", "caption", "text", "label"),
+    "illustration": ("text", "label", "caption", "title"),
+    "sketch": ("text", "label", "caption", "title"),
 }
 _DEFAULT_TEXT_FIELDS = ("text", "label", "value", "caption", "title")
 
@@ -706,6 +721,52 @@ def _first_present(action: dict[str, Any], keys: Iterable[str]) -> tuple[str | N
     return None, None
 
 
+def _sketch_numbers(value: Any, count: int) -> list[float] | None:
+    """Read ``count`` numbers on the 0-100 sketch grid, clamped to it."""
+    if not isinstance(value, (list, tuple)) or len(value) < count:
+        return None
+    numbers = [_finite_float(item) for item in value[:count]]
+    if any(number is None for number in numbers):
+        return None
+    return [max(0.0, min(100.0, number)) for number in numbers]
+
+
+def _parse_sketch(raw: Any) -> tuple[list[tuple[str, Any, str | None]], int]:
+    """Return the usable (kind, data, color) shapes and how many were dropped."""
+    if not isinstance(raw, list):
+        return [], 0
+    shapes: list[tuple[str, Any, str | None]] = []
+    dropped = max(0, len(raw) - MAX_SKETCH_SHAPES)
+    for item in raw[:MAX_SKETCH_SHAPES]:
+        shape = None
+        if isinstance(item, dict):
+            color = item.get("color") if item.get("color") in VALID_COLORS else None
+            if isinstance(item.get("line"), list):
+                points = [_sketch_numbers(p, 2) for p in item["line"][:MAX_SKETCH_POINTS]]
+                if len(points) >= 2 and all(points):
+                    shape = ("line", points, color)
+            elif "circle" in item:
+                values = _sketch_numbers(item["circle"], 3)
+                if values and values[2] > 0:
+                    shape = ("circle", values, color)
+            elif "oval" in item:
+                values = _sketch_numbers(item["oval"], 4)
+                if values and values[2] > 0 and values[3] > 0:
+                    shape = ("oval", values, color)
+            elif "label" in item:
+                value = item["label"]
+                if isinstance(value, list) and len(value) >= 3:
+                    position = _sketch_numbers(value, 2)
+                    text = str(value[2]).strip()[:40]
+                    if position and text:
+                        shape = ("label", (position, text), color)
+        if shape is None:
+            dropped += 1
+        else:
+            shapes.append(shape)
+    return shapes, dropped
+
+
 def _raw_coordinate_key(action: dict[str, Any]) -> str | None:
     for key in _RAW_COORD_KEYS:
         if key in action:
@@ -776,7 +837,10 @@ def _parse_table_data(action: dict[str, Any]) -> tuple[list[list[str]] | None, b
     found_rows = False
     for key in ("rows", "data", "table", "cells"):
         if key in action:
-            rows_raw = action[key]
+            candidate = action[key]
+            if key == "rows" and isinstance(candidate, (int, float)) and not isinstance(candidate, bool):
+                continue
+            rows_raw = candidate
             found_rows = True
             break
     rows: list[list[str]] | None = None
@@ -796,7 +860,7 @@ def _parse_table_data(action: dict[str, Any]) -> tuple[list[list[str]] | None, b
             return None, True, False
     else:
         # Count-based empty grid: {"do":"add","type":"table","cols":3,"rows":2}
-        # Note: a numeric "rows" key only reaches here when it is a count.
+        # Numeric "rows" is skipped above so it is handled as a count here.
         def count(keys: Iterable[str], default: int) -> tuple[int, bool]:
             for key in keys:
                 if key in action:
@@ -809,7 +873,7 @@ def _parse_table_data(action: dict[str, Any]) -> tuple[list[list[str]] | None, b
         col_count, bad_cols = count(("cols", "col_count", "columns", "ncols"), 0)
         if isinstance(action.get("columns"), (list, tuple)):
             col_count, bad_cols = 0, False
-        row_count, bad_rows = count(("row_count", "nrows", "rows_count"), 0)
+        row_count, bad_rows = count(("rows", "row_count", "nrows", "rows_count"), 0)
         if bad_cols or bad_rows:
             return None, True, False
         if col_count == 0 and row_count == 0:
@@ -909,6 +973,8 @@ class _Engine:
         self.width = float(width)
         self.height = float(height)
         self.strict = bool(strict)
+        self._sketch_plan: dict[int, tuple[str, tuple[float, float, float, float]]] = {}
+        self._footer_zone: tuple[float, float, float, float] | None = None
         self.sx = self.width / BOARD_WIDTH
         self.sy = self.height / BOARD_HEIGHT
         self.safe_left = MARGIN_X * self.sx
@@ -929,6 +995,8 @@ class _Engine:
         self._auto_slot_index = 0
         self._reserved_rects: list[tuple[float, float, float, float]] = []
         self._auto_total = 0
+        self._crowded = False
+        self._solo = False
 
     # -- bookkeeping --------------------------------------------------------
     def _fail(self, index: int | None, code: str, message: str, field_name: str | None = None) -> None:
@@ -959,13 +1027,14 @@ class _Engine:
         return comp is None or not comp.removed
 
     def snapshot(self) -> LayoutResult:
-        ops = [copy.deepcopy(op) for owner, op in self._tagged if self._owner_alive(owner)]
+        tagged = [(owner, copy.deepcopy(op)) for owner, op in self._tagged if self._owner_alive(owner)]
+        ops = [op for _, op in tagged]
         # Component rectangles can be apart while their labels (usually drawn
         # just above each rectangle) still collide. Nudge only text ops onto
         # the nearest clear row, keeping their horizontal alignment intact.
         placed_text: list[tuple[float, float, float, float]] = []
         step = max(22.0 * self.sy, 20.0)
-        for op in ops:
+        for owner, op in tagged:
             if op.get("t") != "text" or not isinstance(op.get("text"), str):
                 continue
             size = max(MIN_FONT_SIZE, min(MAX_FONT_SIZE, int(op.get("size", 24))))
@@ -973,6 +1042,10 @@ class _Engine:
             cx = float(op.get("x", self.width / 2))
             left, right = cx - width / 2 - 5, cx + width / 2 + 5
             baseline = float(op.get("y", self.height / 2))
+            component = self.components.get(owner) if isinstance(owner, str) else None
+            if (component and component.kind in {"box", "decision", "terminator", "io", "table"}) or (isinstance(owner, tuple) and owner[0] == "connect"):
+                placed_text.append((left, baseline - size - 4, right, baseline + 5))
+                continue
 
             def bounds_at(y: float) -> tuple[float, float, float, float]:
                 return left, y - size - 4, right, y + 5
@@ -1120,7 +1193,9 @@ class _Engine:
             max_width = 260 * self.sx
         else:
             max_width = min(self.safe_right - self.safe_left, max(w * 1.5, 300 * self.sx))
-        lines, used_size, truncated = _fit_lines(_clean_lines(text, 3), max_width, size)
+        # Text inside a shape wraps onto more lines before it shrinks or is cut.
+        lines, used_size, truncated = _fit_lines(_clean_lines(text, 3), max_width, size,
+                                                 wrap=position == "inside", max_lines=3)
         line_h = used_size * 1.3
         block_h = line_h * len(lines)
         ops: list[dict[str, Any]] = []
@@ -1143,23 +1218,24 @@ class _Engine:
         return ops, truncated, used_size
 
     # -- component sizing -------------------------------------------------------
+    def _table_columns(self, rows: list[list[str]], font: int) -> list[float]:
+        """Preferred column widths: wide enough for the text, within limits."""
+        return [max(110.0, min(260.0, max(_text_width(row[c], font) for row in rows) + 24)) * self.sx
+                for c in range(len(rows[0]))]
+
     def _table_dimensions(self, rows: list[list[str]], scale: float) -> tuple[float, float, float, float]:
-        cell_w = min(max(110 * self.sx, 90 * self.sx), 170 * self.sx) * scale
-        cell_h = 46 * self.sy * scale
-        total_w = len(rows[0]) * cell_w
-        total_h = len(rows) * cell_h
+        solo = 1.35 if self._solo else 1.0  # a lone table can be read from the back row
+        columns = self._table_columns(rows, _KIND_FONT["table"])
         max_w = (self.safe_right - self.safe_left) * 0.92
-        max_h = (self.safe_bottom - self.safe_top) * 0.62
-        if total_w > max_w:
-            cell_w *= max_w / total_w
-            total_w = max_w
-        if total_h > max_h:
-            cell_h *= max_h / total_h
-            total_h = max_h
-        return total_w, total_h, cell_w, cell_h
+        max_h = (self.safe_bottom - self.safe_top) * 0.72
+        total_w = min(sum(columns) * scale * solo, max_w)
+        total_h = min(len(rows) * 52 * self.sy * scale * solo, max_h)
+        return total_w, total_h, total_w / len(rows[0]), total_h / len(rows)
 
     def _default_size(self, kind: str, text: str, font: int, scale: float,
-                      table_rows: list[list[str]] | None) -> tuple[float, float]:
+                      table_rows: list[list[str]] | None, slot: str | None = None) -> tuple[float, float]:
+        # The title and footer have their own strips, so they are never narrowed.
+        crowded = self._crowded and slot not in ("title", "footer")
         base_w, base_h = _KIND_SIZES[kind]
         w, h = base_w * self.sx * scale, base_h * self.sy * scale
         if kind in ("text", "formula"):
@@ -1168,12 +1244,18 @@ class _Engine:
             lines = _clean_lines(text, 4) or [""]
             fitted, used, _ = _fit_lines(lines, target, font, wrap=True, max_lines=4)
             longest = max((_text_width(line, used) for line in fitted), default=0)
+            if crowded:  # stay inside one grid column
+                target = min(target, 280 * self.sx)
+                fitted, used, _ = _fit_lines(lines, target - 28 * self.sx, font, wrap=True, max_lines=4)
+                longest = max((_text_width(line, used) for line in fitted), default=0)
             w = self._clamp_number(max(w, longest + 28 * self.sx), 140 * self.sx, target)
             h = max(h, len(fitted) * used * 1.35 + 20 * self.sy)
         elif kind == "box" and text:
             longest = max((_text_width(line, font) for line in _clean_lines(text, 3)), default=0)
-            w = self._clamp_number(max(w, longest + 36 * self.sx), w, 560 * self.sx)
-            h = max(h, len(_clean_lines(text, 3)) * font * 1.35 + 24 * self.sy)
+            cap = (280 if crowded else 560) * self.sx
+            w = self._clamp_number(max(w, longest + 36 * self.sx), min(w, cap), cap)
+            fitted, used, _ = _fit_lines(_clean_lines(text, 3), w - 16 * self.sx, font, wrap=True, max_lines=3)
+            h = max(h, len(fitted) * used * 1.35 + 24 * self.sy)
         elif kind == "table" and table_rows:
             w, h, _, _ = self._table_dimensions(table_rows, scale)
         return (min(w, self.safe_right - self.safe_left),
@@ -1211,6 +1293,35 @@ class _Engine:
             ops = [self._rect_op(rect, color)]
             if comp.text.strip():
                 ops.extend(add_label(comp.text, comp.font_size, "inside"))
+                for op in ops[1:]:
+                    if op.get("t") == "text":
+                        op["max_width"] = max(20, comp.w - 20 * self.sx)
+            return ops, truncated
+
+        if kind in ("decision", "terminator", "io"):
+            x, y, w, h = rect
+            cx, cy = comp.center
+            if kind == "decision":
+                pts = [(cx,y),(x+w,cy),(cx,y+h),(x,cy),(cx,y)]
+                inset = .24
+            elif kind == "io":
+                pts = [(x+w*.15,y),(x+w,y),(x+w*.85,y+h),(x,y+h),(x+w*.15,y)]
+                inset = .17
+            else:
+                radius = min(h/2, w/4)
+                pts = [(x+w-radius+radius*math.cos(a), cy+radius*math.sin(a))
+                       for a in [(-math.pi/2)+i*math.pi/12 for i in range(13)]]
+                pts += [(x+radius+radius*math.cos(a), cy+radius*math.sin(a))
+                        for a in [(math.pi/2)+i*math.pi/12 for i in range(13)]]
+                pts.append(pts[0])
+                inset = .14
+            ops = [self._path_op(pts, color)]
+            if comp.text:
+                inner = (x+w*inset, y+h*.22, w*(1-2*inset), h*.56)
+                labels, truncated, _ = self._label_ops(inner, comp.text, comp.font_size, color, "inside")
+                for label in labels:
+                    label["max_width"] = inner[2]-8
+                ops.extend(labels)
             return ops, truncated
 
         if kind == "arrow":
@@ -1240,6 +1351,24 @@ class _Engine:
                 ops.append(self._line_op((tx, oy - 5 * self.sy), (tx, oy + 5 * self.sy), color))
                 ty = oy - (oy - y_end) * tick / 5
                 ops.append(self._line_op((ox - 5 * self.sx, ty), (ox + 5 * self.sx, ty), color))
+            # When the paired curve supplies numeric samples, label the y
+            # ticks with the same range used to plot those samples. Without
+            # these labels, min/max normalization makes every data series fill
+            # the graph while hiding the values that give its height meaning.
+            curve = next((candidate for candidate in self._active_components()
+                          if candidate.kind == "curve" and candidate.slot == comp.slot
+                          and candidate.props.get("values")), None)
+            if curve is not None:
+                values = curve.props["values"]
+                low, high = min(values), max(values)
+                if math.isclose(low, high):
+                    low, high = low - 1, high + 1
+                tick_font = max(12, min(16, comp.font_size - 8))
+                for tick in range(6):
+                    value = high - (high - low) * tick / 5
+                    ty = y_end + (oy - y_end) * tick / 5
+                    ops.append(self._text_op(ox - 24 * self.sx, ty + 5 * self.sy,
+                                             f"{value:.3g}", tick_font, color))
             font = comp.font_size
             x_label = comp.props.get("xlabel", "x")
             y_label = comp.props.get("ylabel", "y")
@@ -1258,9 +1387,9 @@ class _Engine:
 
         if kind == "curve":
             x, y, w, h = rect
-            inset_x, inset_y = 16 * self.sx, 16 * self.sy
-            left, right = x + inset_x, x + w - inset_x
-            top, bottom = y + inset_y, y + h - inset_y
+            # Use the same plotting bounds as axes, regardless of action order.
+            left, right = x + 38 * self.sx, x + w - 30 * self.sx
+            top, bottom = y + 30 * self.sy, y + h - 38 * self.sy
             points = self._curve_points(comp, left, right, top, bottom)
             ops: list[dict[str, Any]] = []
             if comp.props.get("show_axes"):
@@ -1296,7 +1425,170 @@ class _Engine:
         if kind == "table":
             return self._render_table(comp, add_label)
 
+        if kind == "illustration":
+            ops = self._render_illustration(comp)
+            ops.extend(add_label(comp.text, comp.font_size, "below"))
+            return ops, truncated
+
+        if kind == "sketch":
+            # The caption stays inside the component so neighbours cannot cover it.
+            room = 34 * self.sy if comp.text.strip() else 0
+            ops = self._render_sketch(comp, comp.h - room)
+            if room:
+                ops.append(self._text_op(comp.center[0], comp.y + comp.h - 8 * self.sy,
+                                         comp.text[:48], comp.font_size, color))
+            return ops, truncated
+
         return [], truncated
+
+    def _render_sketch(self, comp: Component, height: float) -> list[dict[str, Any]]:
+        """Scale model-drawn shapes to fill the component, keeping proportions."""
+        shapes = comp.props["shapes"]
+        xs: list[float] = []
+        ys: list[float] = []
+        for shape, data, _color in shapes:
+            if shape == "line":
+                xs += [p[0] for p in data]
+                ys += [p[1] for p in data]
+            elif shape == "label":
+                xs.append(data[0][0])
+                ys.append(data[0][1])
+            else:
+                px, py, rx = data[:3]
+                ry = data[3] if shape == "oval" else rx
+                xs += [max(0, px - rx), min(100, px + rx)]
+                ys += [max(0, py - ry), min(100, py + ry)]
+        # Models often draw in one corner of the grid, so fit what was drawn.
+        span_x = max(max(xs) - min(xs), 20)
+        span_y = max(max(ys) - min(ys), 20)
+        unit = min(comp.w / span_x, height / span_y)
+        mid_x, mid_y = (max(xs) + min(xs)) / 2, (max(ys) + min(ys)) / 2
+
+        def pt(px: float, py: float) -> tuple[float, float]:
+            return (comp.x + comp.w / 2 + (px - mid_x) * unit,
+                    comp.y + height / 2 + (py - mid_y) * unit)
+
+        ops: list[dict[str, Any]] = []
+        strokes: list[list[tuple[float, float]]] = []
+        labels = []
+        for shape, data, own_color in shapes:
+            color = own_color or comp.color
+            if shape == "label":
+                labels.append((data, color))
+                continue
+            if shape == "line":
+                points = [pt(*p) for p in data]
+                ops.append(self._path_op(points, color))
+            else:
+                if shape == "circle":
+                    px, py, radius = data
+                    rx = ry = min(radius, px, py, 100 - px, 100 - py)
+                else:
+                    px, py, rx, ry = data
+                points = [pt(max(0, min(100, px + rx * math.cos(math.tau * i / 32))),
+                             max(0, min(100, py + ry * math.sin(math.tau * i / 32))))
+                          for i in range(33)]
+                if shape == "circle":
+                    cx, cy = pt(px, py)
+                    ops.append({"t": "circle", "x": _round(cx), "y": _round(cy),
+                                "r": _round(rx * unit), "c": color})
+                else:
+                    ops.append(self._path_op(points, color))
+            strokes.append(points)
+
+        # Sample the strokes, then move each label to the clearest nearby spot.
+        dots = [(a[0] + (b[0] - a[0]) * i / 24, a[1] + (b[1] - a[1]) * i / 24)
+                for points in strokes for a, b in zip(points, points[1:]) for i in range(25)]
+        taken: list[tuple[float, float, float, float]] = []
+        size = MIN_FONT_SIZE + 2
+        caption = comp.text[:48].strip()
+        if caption:
+            # Reserve the caption first so that no label is placed on it.
+            half = _text_width(caption, comp.font_size) / 2 + 4
+            taken.append((comp.center[0] - half, comp.y + comp.h - 8 * self.sy - comp.font_size,
+                          2 * half, comp.font_size + 8))
+        for ((px, py), text), color in labels:
+            x, y = pt(px, py)
+            half = _text_width(text, size) / 2 + 4
+
+            def cost(offset: tuple[float, float]) -> tuple[int, float]:
+                box = (x + offset[0] - half, y + offset[1] - size, 2 * half, size + 6)
+                hits = sum(box[0] <= dx <= box[0] + box[2] and box[1] <= dy <= box[1] + box[3]
+                           for dx, dy in dots)
+                hits += 1000 * sum(self._overlaps(box, other, 2) for other in taken)
+                return hits, abs(offset[0]) + abs(offset[1])
+
+            step = min(half, 60)  # a label must stay close to the part it names
+            dx, dy = min(((sx * step, sy) for sx in (0, -1, 1, -2, 2)
+                          for sy in (0, -22, 22, -44, 44)), key=cost)
+            op = self._text_op(x + dx, y + dy, text, size, color)
+            taken.append((op["x"] - half, op["y"] - size, 2 * half, size + 6))
+            ops.append(op)
+        return ops
+
+    def _render_illustration(self, comp: Component) -> list[dict[str, Any]]:
+        """Draw a recognizable subject with server-owned vector geometry."""
+        x, y, w, h = comp.x, comp.y, comp.w, comp.h
+        color = comp.color
+
+        def pt(px: float, py: float) -> tuple[float, float]:
+            return (x + px * w, y + py * h)
+
+        def path(points: list[tuple[float, float]]) -> dict[str, Any]:
+            return self._path_op([pt(px, py) for px, py in points], color)
+
+        def circle(px: float, py: float, radius: float) -> dict[str, Any]:
+            cx, cy = pt(px, py)
+            return {"t": "circle", "x": _round(cx), "y": _round(cy),
+                    "r": _round(min(w, h) * radius), "c": color}
+
+        subject = comp.props.get("subject")
+        if subject == "brain":
+            return [
+                path([(.50,.17),(.39,.10),(.29,.14),(.24,.23),(.17,.25),(.14,.36),(.18,.45),(.15,.55),(.22,.65),(.30,.68),(.38,.74),(.50,.71),(.62,.74),(.70,.66),(.79,.63),(.84,.53),(.81,.43),(.84,.34),(.77,.25),(.70,.23),(.65,.14),(.55,.12),(.50,.17)]),
+                path([(.50,.17),(.49,.30),(.51,.42),(.49,.55),(.50,.71)]),
+                path([(.28,.24),(.35,.21),(.41,.27),(.37,.34),(.28,.35),(.23,.42)]),
+                path([(.20,.48),(.29,.44),(.37,.49),(.34,.58),(.26,.62)]),
+                path([(.58,.20),(.66,.18),(.72,.27),(.67,.35),(.58,.33),(.54,.40)]),
+                path([(.56,.47),(.65,.42),(.75,.46),(.77,.54),(.68,.61),(.59,.57)]),
+                path([(.50,.70),(.50,.82),(.46,.88),(.54,.88),(.50,.82)]),
+            ]
+        if subject == "car":
+            return [
+                path([(.10,.60),(.15,.54),(.26,.50),(.36,.31),(.47,.25),(.67,.25),(.78,.39),(.87,.47),(.93,.54),(.95,.64),(.92,.70),(.12,.70),(.10,.60)]),
+                path([(.32,.48),(.40,.33),(.49,.29),(.57,.29),(.57,.48),(.32,.48)]),
+                path([(.61,.29),(.66,.29),(.75,.40),(.78,.48),(.61,.48),(.61,.29)]),
+                path([(.12,.57),(.22,.57)]), path([(.84,.53),(.91,.55)]),
+                circle(.29,.69,.105), circle(.76,.69,.105),
+                circle(.29,.69,.038), circle(.76,.69,.038),
+                path([(.39,.58),(.52,.58)]), path([(.61,.58),(.68,.58)]),
+            ]
+        if subject == "tree":
+            return [
+                path([(.46,.86),(.46,.55),(.39,.46),(.43,.40),(.40,.32),(.46,.26),(.48,.18),(.55,.20),(.60,.26),(.67,.27),(.71,.35),(.69,.43),(.75,.50),(.69,.57),(.68,.86),(.58,.86),(.57,.56),(.51,.56),(.52,.86)]),
+                path([(.49,.55),(.38,.43),(.31,.41)]), path([(.59,.53),(.70,.41),(.78,.39)]),
+                path([(.49,.69),(.38,.59),(.31,.58)]), path([(.58,.69),(.68,.59),(.75,.57)]),
+                path([(.43,.86),(.70,.86)]),
+            ]
+        if subject == "sun":
+            ops = [circle(.5,.49,.235)]
+            for i in range(12):
+                angle = (math.tau * i) / 12
+                inner = (.5 + math.cos(angle)*.29, .49 + math.sin(angle)*.29)
+                outer = (.5 + math.cos(angle)*.41, .49 + math.sin(angle)*.41)
+                ops.append(path([inner, outer]))
+            ops.extend([path([(.42,.46),(.45,.44)]), path([(.55,.44),(.58,.46)]),
+                        path([(.42,.55),(.47,.59),(.53,.59),(.58,.55)])])
+            return ops
+        return [
+            circle(.50,.19,.095),
+            path([(.44,.29),(.39,.34),(.38,.53),(.43,.57),(.44,.43),(.45,.59),(.55,.59),(.56,.43),(.57,.57),(.62,.53),(.61,.34),(.56,.29)]),
+            path([(.41,.34),(.32,.45),(.25,.58),(.20,.57)]),
+            path([(.59,.34),(.68,.45),(.75,.58),(.80,.57)]),
+            path([(.46,.58),(.44,.76),(.40,.90),(.35,.92)]),
+            path([(.54,.58),(.56,.76),(.60,.90),(.65,.92)]),
+            path([(.32,.45),(.29,.42)]), path([(.68,.45),(.71,.42)]),
+        ]
 
     def _render_battery(self, comp: Component) -> list[dict[str, Any]]:
         x, y, w, h = comp.x, comp.y, comp.w, comp.h
@@ -1379,8 +1671,7 @@ class _Engine:
             if shape == "cosine":
                 offset = math.cos(2 * math.pi * cycles * t)
             elif shape == "quadratic":
-                offset = 2 * ((t - 0.5) ** 2) * 2 - 1  # -1 centre .. +1 edges (inverted below)
-                offset = -offset
+                offset = 8 * (t - 0.5) ** 2 - 1
             elif shape == "exponential":
                 offset = 2 * ((math.exp(2.2 * t) - 1) / (math.exp(2.2) - 1)) - 1
             elif shape == "log":
@@ -1395,6 +1686,8 @@ class _Engine:
                 offset = max(-1.0, min(1.0, offset)) if slope != 0 else 0.0
             else:  # sine
                 offset = math.sin(2 * math.pi * cycles * t)
+            if shape != "line" and slope < 0:
+                offset = -offset
             points.append((px, mid - offset * amp))
         return points
 
@@ -1403,29 +1696,31 @@ class _Engine:
         if not rows:
             return [], False
         truncated = False
-        _w, _h, cell_w, cell_h = self._table_dimensions(rows, 1.0)
-        # Re-derive cell sizes from the actual placed rect so lines line up.
-        cell_w = comp.w / len(rows[0])
+        columns = self._table_columns(rows, comp.font_size)
+        columns = [width * comp.w / sum(columns) for width in columns]
+        lefts = [comp.x + sum(columns[:c]) for c in range(len(columns))]
         cell_h = comp.h / len(rows)
         ops = [self._rect_op((comp.x, comp.y, comp.w, comp.h), comp.color)]
         for r in range(1, len(rows)):
             ly = comp.y + r * cell_h
             ops.append(self._line_op((comp.x, ly), (comp.x + comp.w, ly), comp.color))
-        for c in range(1, len(rows[0])):
-            lx = comp.x + c * cell_w
+        for lx in lefts[1:]:
             ops.append(self._line_op((lx, comp.y), (lx, comp.y + comp.h), comp.color))
         for r, row in enumerate(rows):
+            # The first row is the header, as in a spreadsheet.
+            color = "yellow" if r == 0 and comp.color == "white" else comp.color
             for c, value in enumerate(row):
                 if not value.strip():
                     continue
-                display, used, cut = _fit_single_line(value, max(24 * self.sx, cell_w - 12 * self.sx),
-                                                      comp.font_size)
+                lines, used, cut = _fit_lines([value], max(24 * self.sx, columns[c] - 12 * self.sx),
+                                              comp.font_size, wrap=True, max_lines=2)
                 truncated = truncated or cut
-                if not display:
-                    continue
-                ccx = comp.x + c * cell_w + cell_w / 2
+                ccx = lefts[c] + columns[c] / 2
                 ccy = comp.y + r * cell_h + cell_h / 2
-                ops.append(self._text_op(ccx, ccy + used * 0.35, display, used, comp.color))
+                for i, line in enumerate(lines):
+                    if line:
+                        baseline = ccy + used * 0.35 + (i - (len(lines) - 1) / 2) * used * 1.15
+                        ops.append(self._text_op(ccx, baseline, line, used, color))
         title = comp.props.get("title", "")
         if title:
             ops.extend(add_label(title, comp.font_size, "above"))
@@ -1471,6 +1766,15 @@ class _Engine:
 
     # -- pre-scan ---------------------------------------------------------------
     def _prescan(self, actions: list[Any]) -> None:
+        # Four or more items (not counting title/footer) must share grid columns.
+        self._crowded = sum(
+            1 for a in actions[:MAX_ACTIONS]
+            if isinstance(a, dict) and self._infer_verb(a) == "add"
+            and normalize_slot(a.get("slot")) not in ("title", "footer")) >= 4
+        self._solo = sum(
+            1 for a in actions[:MAX_ACTIONS]
+            if isinstance(a, dict) and self._infer_verb(a) == "add"
+            and normalize_slot(a.get("slot")) not in ("title", "footer")) == 1
         reserved: list[tuple[float, float, float, float]] = []
         seen_ids: set[str] = set()
         auto = 0
@@ -1510,7 +1814,7 @@ class _Engine:
             text = _coerce_text(_first_present(action, _TEXT_FIELDS.get(kind, _DEFAULT_TEXT_FIELDS))[1]) or ""
             font, _bad = _resolve_font_size(action, _KIND_FONT[kind])
             scale, _bad_scale = _resolve_scale(action)
-            w, h = self._default_size(kind, text, font, scale, table_rows)
+            w, h = self._default_size(kind, text, font, scale, table_rows, canonical)
             cx, cy = self.slot_centers[canonical]
             reserved.append(self._clamp_rect_center(cx, cy, w, h))
         self._reserved_rects = reserved
@@ -1561,7 +1865,10 @@ class _Engine:
             self._fail(MAX_ACTIONS, "too_many_actions",
                        f"At most {MAX_ACTIONS} board actions are allowed; extra actions were ignored.")
             actions = actions[:MAX_ACTIONS]
+        if self._layout_flowchart(actions):
+            return self.snapshot()
         self._prescan(actions)
+        self._sketch_plan = self._plan_sketches(actions)
         for index, action in enumerate(actions):
             try:
                 self._process_action(index, action)
@@ -1570,6 +1877,198 @@ class _Engine:
             except Exception as exc:  # never let one bad action sink the beat
                 self._fail(index, "invalid_action", f"Action could not be laid out ({exc.__class__.__name__}).")
         return self.snapshot()
+
+    def _plan_sketches(self, actions: list[Any]) -> dict[int, tuple[str, tuple[float, float, float, float]]]:
+        """Give every sketch a grid cell and size it from what else is on the board.
+
+        Returns ``{action index: (slot, rect)}``.  An empty plan keeps the
+        ordinary one-at-a-time placement.
+        """
+        if self.components:
+            return {}
+        sketches: list[tuple[int, str | None]] = []
+        others: set[str] = set()
+        title = footer = False
+        for index, action in enumerate(actions):
+            if not isinstance(action, dict):
+                continue
+            verb = self._infer_verb(action)
+            if verb in ("remove", "clear"):
+                return {}
+            if verb != "add":
+                continue
+            kind = normalize_kind(action.get("type") or action.get("kind"))
+            slot = normalize_slot(_first_present(
+                action, ("slot", "position", "place", "location", "area", "region", "cell"))[1])
+            if kind == "sketch":
+                if _parse_sketch(action.get("shapes"))[0] and slot not in ("title", "footer"):
+                    sketches.append((index, slot))
+            elif slot == "title":
+                title = True
+            elif slot == "footer":
+                footer = True
+            elif kind in ("arrow", "wire") and _first_present(action, ("from", "from_id", "source"))[0]:
+                continue
+            elif slot is None:
+                return {}  # its position is not known yet
+            else:
+                others.add(slot)
+        if not sketches or len(sketches) + len(others) > len(_GRID_SLOTS):
+            return {}
+
+        cells = {name: divmod(number, 3) for number, name in enumerate(_GRID_SLOTS)}
+        chosen: dict[int, str] = {}
+        taken = set(others)
+        for index, slot in sketches:  # honour free requested slots first
+            if slot in cells and slot not in taken:
+                chosen[index] = slot
+                taken.add(slot)
+        for index, slot in sketches:
+            if index in chosen:
+                continue
+            row, col = cells.get(slot or "center", (1, 1))
+            free = [name for name in _GRID_SLOTS if name not in taken]
+            chosen[index] = min(free, key=lambda n: (abs(cells[n][0] - row) * 2 + abs(cells[n][1] - col)))
+            taken.add(chosen[index])
+
+        top = 112 if title else 40
+        bottom = 490 if footer else 592
+        if footer:  # a long footer wraps upward, so keep that strip clear
+            self._footer_zone = (200 * self.sx, 500 * self.sy, 600 * self.sx, 120 * self.sy)
+        plan = {}
+        if not others:
+            # Only diagrams: the used rows and columns share the whole board.
+            rows = sorted({cells[n][0] for n in chosen.values()})
+            gap_x, gap_y = 48, 24
+            height = (bottom - top - gap_y * (len(rows) - 1)) / len(rows)
+            for index, slot in chosen.items():
+                row = cells[slot][0]
+                cols = sorted(cells[n][1] for n in chosen.values() if cells[n][0] == row)
+                width = min(640, (920 - gap_x * (len(cols) - 1)) / len(cols))
+                left = 500 - (width * len(cols) + gap_x * (len(cols) - 1)) / 2
+                x = left + cols.index(cells[slot][1]) * (width + gap_x)
+                y = top + rows.index(row) * (height + gap_y)
+                plan[index] = (slot, (x * self.sx, y * self.sy, width * self.sx, height * self.sy))
+            return plan
+
+        # Mixed board: neighbours stay put; a sketch grows into empty rows of its column.
+        for index, slot in chosen.items():
+            row, col = cells[slot]
+            first = last = row
+            while first > 0 and _GRID_SLOTS[(first - 1) * 3 + col] not in taken:
+                first -= 1
+                taken.add(_GRID_SLOTS[first * 3 + col])
+            while last < 2 and _GRID_SLOTS[(last + 1) * 3 + col] not in taken:
+                last += 1
+                taken.add(_GRID_SLOTS[last * 3 + col])
+            x, y0, width, _ = _BASE_SLOT_RECTS[_GRID_SLOTS[first * 3 + col]]
+            _, y1, _, h1 = _BASE_SLOT_RECTS[_GRID_SLOTS[last * 3 + col]]
+            y0, y1 = max(y0, top), min(y1 + h1, bottom)
+            plan[index] = (slot, (x * self.sx, y0 * self.sy, width * self.sx, (y1 - y0) * self.sy))
+        return plan
+
+    def _layout_flowchart(self, actions: list[Any]) -> bool:
+        """Arrange simple acyclic flowcharts in rows with space for branches."""
+        nodes, edges = {}, []
+        title = None
+        annotations = []
+        for action in actions:
+            if not isinstance(action, dict) or _raw_coordinate_key(action) is not None:
+                return False
+            verb = self._infer_verb(action)
+            if verb == "add":
+                kind = normalize_kind(action.get("type") or action.get("kind"))
+                if kind == "text" and normalize_slot(action.get("slot")) == "title" and title is None:
+                    title = str(_first_present(action, _DEFAULT_TEXT_FIELDS)[1] or "")[:100]
+                    continue
+                key = _id_string(action.get("id"))
+                if kind not in {"box", "decision", "terminator", "io"} or not key or key in nodes:
+                    return False
+                nodes[key] = (kind, action)
+            elif verb == "connect":
+                a = _id_string(_first_present(action, ("from", "from_id", "source", "start", "a"))[1])
+                b = _id_string(_first_present(action, ("to", "to_id", "target", "end", "b"))[1])
+                edges.append((a, b, action))
+            elif verb == "label":
+                annotations.append(action)
+            else:
+                return False
+        for action in annotations:
+            target = _id_string(_first_present(action, ("target", "component", "component_id", "id"))[1])
+            label = str(_first_present(action, ("text", "label", "value"))[1] or "")
+            if target not in nodes:
+                return False
+            kind, node = nodes[target]
+            if not _first_present(node, _DEFAULT_TEXT_FIELDS)[1]:
+                nodes[target] = (kind, dict(node, text=label))
+        if not any(kind == "decision" for kind, _ in nodes.values()) or not edges or len(nodes) > 12:
+            return False
+        if any(a not in nodes or b not in nodes or a == b for a,b,_ in edges):
+            return False
+        incoming = {key: 0 for key in nodes}
+        outgoing = {key: [] for key in nodes}
+        unique = []
+        seen = set()
+        for a,b,action in edges:
+            if (a,b) in seen:
+                continue
+            seen.add((a,b)); unique.append((a,b,action))
+            incoming[b] += 1; outgoing[a].append(b)
+        ready = [key for key in nodes if incoming[key] == 0]
+        ranks = {key: 0 for key in nodes}
+        visited = 0
+        while ready:
+            key = ready.pop(0); visited += 1
+            for child in outgoing[key]:
+                ranks[child] = max(ranks[child], ranks[key]+1)
+                incoming[child] -= 1
+                if incoming[child] == 0:
+                    ready.append(child)
+        if visited != len(nodes):
+            return False
+        rows = [[key for key in nodes if ranks[key] == rank] for rank in range(max(ranks.values())+1)]
+        if len(rows) > 5 or max(map(len, rows)) > 4:
+            return False
+        # Place siblings in their parent's order to reduce crossing branches.
+        for rank in range(1, len(rows)):
+            previous = {key: i for i, key in enumerate(rows[rank-1])}
+            def parent_order(key):
+                parents = [previous[a] for a,b,_ in unique if b == key and a in previous]
+                return sum(parents)/len(parents) if parents else len(previous)/2
+            rows[rank].sort(key=parent_order)
+        top = self.safe_top + (55*self.sy if title else 0)
+        row_h = (self.safe_bottom-top)/len(rows)
+        node_h = min(90*self.sy, row_h*.55)
+        for rank, row in enumerate(rows):
+            lane = (self.safe_right-self.safe_left)/len(row)
+            node_w = min(250*self.sx, lane*.74)
+            for col, key in enumerate(row):
+                kind, action = nodes[key]
+                cx = self.safe_left + lane*(col+.5)
+                cy = top + row_h*(rank+.5)
+                color, bad_color = _resolve_color(action)
+                label = str(_first_present(action, _DEFAULT_TEXT_FIELDS)[1] or "")[:100]
+                font, bad_font = _resolve_font_size(action, 24)
+                action_index = next((i for i, candidate in enumerate(actions) if candidate is action), 0)
+                if bad_color:
+                    self._warn(action_index, "invalid_color", "Unknown color; white was used instead.")
+                if bad_font:
+                    self._warn(action_index, "invalid_font_size", "Font size was out of range; a safe size was used.")
+                self.components[key] = Component(id=key, kind=kind, slot="center", x=cx-node_w/2,
+                    y=cy-node_h/2, w=node_w, h=node_h, text=label, color=color, font_size=font)
+        for a,b,action in unique:
+            color, _ = _resolve_color(action)
+            label = str(_first_present(action, ("label", "text", "caption"))[1] or "")[:30]
+            made = self._connection_ops(self.components[a], self.components[b], color, action.get("arrow", True) is not False, 22, label)
+            if made:
+                self._tagged.extend((("connect",a,b), op) for op in made[0])
+        for key, comp in self.components.items():
+            ops, _ = self._render_component(comp)
+            self._tagged.extend((key, op) for op in ops)
+        if title:
+            text, size, _ = _fit_single_line(title, self.safe_right-self.safe_left, 32)
+            self._tagged.append(("flow-title", self._text_op(self.width/2, self.safe_top+size, text, size, "yellow")))
+        return True
 
     def _process_action(self, index: int, action: Any) -> None:
         if not isinstance(action, dict):
@@ -1677,6 +2176,9 @@ class _Engine:
         if bad_font:
             self._warn(index, "invalid_size", "Invalid font size; the default size was used.", field_name="size")
 
+        if kind == "table" and self._solo and font == _KIND_FONT["table"]:
+            font = 28
+
         # primary / companion text
         text_key, text_raw = _first_present(action, _TEXT_FIELDS.get(kind, _DEFAULT_TEXT_FIELDS))
         text = _coerce_text(text_raw) if text_key is not None else ""
@@ -1691,6 +2193,30 @@ class _Engine:
         # kind-specific payloads
         props: dict[str, Any] = {}
         table_rows: list[list[str]] | None = None
+        if kind == "illustration":
+            raw_subject = _coerce_text(action.get("subject")) if "subject" in action else None
+            subject_aliases = {
+                "brain": "brain", "human brain": "brain", "car": "car", "automobile": "car",
+                "tree": "tree", "sun": "sun", "star": "sun", "person": "person",
+                "human": "person", "human figure": "person",
+            }
+            subject = subject_aliases.get((raw_subject or "").strip().lower())
+            if subject is None:
+                self._fail(index, "invalid_illustration",
+                           "An illustration needs subject: brain, car, tree, sun, or person.",
+                           field_name="subject")
+                return
+            props["subject"] = subject
+        if kind == "sketch":
+            shapes, dropped = _parse_sketch(action.get("shapes"))
+            if not shapes:
+                self._fail(index, "invalid_sketch",
+                           "A sketch needs 'shapes': lines, circles, ovals or labels on a 0-100 grid.",
+                           field_name="shapes")
+                return
+            if dropped:
+                self._warn(index, "sketch_shapes_dropped", f"{dropped} sketch shapes could not be used.")
+            props["shapes"] = shapes
         if kind == "table":
             table_rows, invalid, cut = _parse_table_data(action)
             if invalid or table_rows is None:
@@ -1736,12 +2262,17 @@ class _Engine:
                 direction = "down"
             props["direction"] = direction
 
-        w, h = self._default_size(kind, text, font, scale, table_rows)
+        w, h = self._default_size(kind, text, font, scale, table_rows, canonical_slot)
 
         # placement
         existing = [(c.x, c.y, c.w, c.h) for c in self._active_components()]
-        is_auto = canonical_slot is None
-        if is_auto:
+        if self._footer_zone and canonical_slot != "footer":
+            existing.append(self._footer_zone)
+        planned = self._sketch_plan.get(index) if kind == "sketch" else None
+        is_auto = planned is None and canonical_slot is None
+        if planned:
+            canonical_slot, rect = planned
+        elif is_auto:
             canonical_slot = "center"  # replaced by the placed centre's nearest slot below
             centers = self._auto_centers(self._auto_total or 1)
             start = self._auto_slot_index
@@ -1771,9 +2302,9 @@ class _Engine:
         else:
             # Curves drawn on axes share the axes' plot area on purpose.
             axes_twin = None
-            if kind == "curve":
+            if kind in ("curve", "axes"):
                 for other in self._active_components():
-                    if other.kind == "axes" and other.slot == canonical_slot:
+                    if other.kind == ("axes" if kind == "curve" else "curve") and other.slot == canonical_slot:
                         axes_twin = other
                         break
             if axes_twin is not None:
@@ -1782,6 +2313,11 @@ class _Engine:
             else:
                 preferred = self.slot_centers[canonical_slot]
                 rect, overlapped = self._find_rect(preferred, w, h, existing)
+                # Sketches and axes scale cleanly, so shrink them before letting them overlap.
+                for factor in (0.85, 0.72, 0.6, 0.5):
+                    if not (overlapped and kind in ("sketch", "axes")):
+                        break
+                    rect, overlapped = self._find_rect(preferred, w * factor, h * factor, existing)
                 if overlapped:
                     self._warn(index, "slot_overlap",
                                f"Slot '{canonical_slot}' is crowded; the component was placed as closely as possible.")
@@ -1826,19 +2362,97 @@ class _Engine:
             return None
         p1 = self._border_point((source.x, source.y, source.w, source.h), dc)
         p2 = self._border_point((dest.x, dest.y, dest.w, dest.h), sc)
+        def diamond_border(comp, toward, default):
+            if comp.kind != "decision":
+                return default
+            x, y = comp.center
+            dx, dy = toward[0]-x, toward[1]-y
+            scale = 1 / (abs(dx)/(comp.w/2) + abs(dy)/(comp.h/2))
+            return x+dx*scale, y+dy*scale
+        p1, p2 = diamond_border(source, dc, p1), diamond_border(dest, sc, p2)
         new_ops: list[dict[str, Any]] = [self._line_op(p1, p2, color, arrow=arrow)]
+        route = []
+        flow_shapes = {"box", "decision", "terminator", "io"}
+        if source.kind in flow_shapes and dest.kind in flow_shapes:
+            route = self._route_boxes(source, dest)
+            if route and len(route) > 2:
+                # Keep the arrowhead on the final segment of the route.
+                new_ops = [self._path_op(route[:-1], color),
+                           self._line_op(route[-2], route[-1], color, arrow=arrow)]
+                p1, p2 = max(zip(route, route[1:]), key=lambda pair: math.dist(*pair))
         truncated = False
         if label_text:
-            mx, my = (p1[0] + p2[0]) / 2, (p1[1] + p2[1]) / 2
-            dx, dy = p2[0] - p1[0], p2[1] - p1[1]
-            length = math.hypot(dx, dy) or 1.0
-            nx, ny = -dy / length, dx / length
-            if ny > 0:  # prefer the label above the line
-                nx, ny = -nx, -ny
-            mid_rect = (mx - 60 * self.sx, my - 20 * self.sy + ny * 22, 120 * self.sx, 40 * self.sy)
+            segments = list(zip(route, route[1:])) if route else [(p1, p2)]
+            label_w = min(180*self.sx, max(48*self.sx, _text_width(label_text, font)+16*self.sx))
+            label_h = font*1.5
+            candidates = []
+            for a, b in sorted(segments, key=lambda pair: math.dist(*pair), reverse=True):
+                for fraction in (.5, .3, .7):
+                    mx, my = a[0]+(b[0]-a[0])*fraction, a[1]+(b[1]-a[1])*fraction
+                    if abs(a[0]-b[0]) >= abs(a[1]-b[1]):
+                        candidates.extend([(mx-label_w/2, my-label_h-8), (mx-label_w/2, my+8)])
+                    else:
+                        candidates.extend([(mx+10, my-label_h/2), (mx-label_w-10, my-label_h/2)])
+            occupied = [(c.x,c.y,c.w,c.h) for c in self._active_components()]
+            def penalty(point):
+                x,y = point
+                rect = (x,y,label_w,label_h)
+                outside = x < self.safe_left or y < self.safe_top or x+label_w > self.safe_right or y+label_h > self.safe_bottom
+                return int(outside)*100 + sum(self._overlaps(rect, other, 5) for other in occupied)
+            lx, ly = min(candidates, key=penalty) if candidates else (p1[0], p1[1])
+            lx = self._clamp_number(lx, self.safe_left, self.safe_right-label_w)
+            ly = self._clamp_number(ly, self.safe_top, self.safe_bottom-label_h)
+            mid_rect = (lx, ly, label_w, label_h)
             label_ops, truncated, _used = self._label_ops(mid_rect, label_text, font, color, "inside")
+            for op in label_ops:
+                op["max_width"] = label_w - 16 * self.sx
+                op["halo"] = True
             new_ops.extend(label_ops)
         return new_ops, truncated
+
+    def _route_boxes(self, source: Component, dest: Component) -> list[tuple[float, float]]:
+        """Choose a short orthogonal route around the other components."""
+        gap = 16 * min(self.sx, self.sy)
+        def ports(c: Component):
+            x, y = c.center
+            side = c.w*.075 if c.kind == "io" else 0
+            return [((x, c.y), (x, c.y-gap)), ((x, c.y+c.h), (x, c.y+c.h+gap)),
+                    ((c.x+side, y), (c.x-gap, y)), ((c.x+c.w-side, y), (c.x+c.w+gap, y))]
+        obstacles = [c for c in self._active_components() if c.id not in (source.id, dest.id)]
+        def blocked(a, b):
+            for c in obstacles:
+                l, r, t, d = c.x-gap/2, c.x+c.w+gap/2, c.y-gap/2, c.y+c.h+gap/2
+                if a[0] == b[0] and l < a[0] < r and max(a[1], b[1]) > t and min(a[1], b[1]) < d:
+                    return True
+                if a[1] == b[1] and t < a[1] < d and max(a[0], b[0]) > l and min(a[0], b[0]) < r:
+                    return True
+            return False
+        best, cost = [], float('inf')
+        xs = [self.safe_left, self.safe_right] + [v for c in obstacles for v in (c.x-gap, c.x+c.w+gap)]
+        ys = [self.safe_top, self.safe_bottom] + [v for c in obstacles for v in (c.y-gap, c.y+c.h+gap)]
+        # A downward step leaves the bottom and enters the top, so it does not
+        # share a side port with the arrow coming in.  Decisions branch sideways.
+        downward = source.kind != "decision" and dest.y > source.y + source.h
+        for start_side, (start, a) in enumerate(ports(source)):
+            for end_side, (end, b) in enumerate(ports(dest)):
+                candidates = [[a, (a[0], b[1]), b], [a, (b[0], a[1]), b]]
+                candidates += [[a, (x, a[1]), (x, b[1]), b] for x in xs]
+                candidates += [[a, (a[0], y), (b[0], y), b] for y in ys]
+                for middle in candidates:
+                    points = [start]
+                    for point in middle + [end]:
+                        if point != points[-1]:
+                            points.append(point)
+                    if any(not (0 <= x <= self.width and 0 <= y <= self.height) for x, y in points):
+                        continue
+                    if any(blocked(p, q) for p, q in zip(points, points[1:])):
+                        continue
+                    score = sum(math.dist(p, q) for p, q in zip(points, points[1:])) + len(points)*gap
+                    if downward:
+                        score += (self.width if start_side != 1 else 0) + (self.width/2 if end_side != 0 else 0)
+                    if score < cost:
+                        best, cost = points, score
+        return best
 
     def _do_connect(self, index: int, action: dict[str, Any], default_arrow: bool = False) -> None:
         from_key, from_raw = _first_present(action, ("from", "from_id", "source", "start", "a"))
@@ -1864,6 +2478,9 @@ class _Engine:
             return
         if source.id == dest.id:
             self._fail(index, "self_connection", "A component cannot be connected to itself.")
+            return
+        if any(owner == ("connect", source.id, dest.id) for owner, _ in self._tagged):
+            self._warn(index, "duplicate_connection", "Repeated connection was skipped.")
             return
         color, bad_color = _resolve_color(action)
         if bad_color:
