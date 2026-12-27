@@ -97,7 +97,7 @@ __all__ = [
 ]
 
 # --------------------------------------------------------------------------
-# Board geometry (matches the painter in Smashpaper_v14.html / server/main.py)
+# Board geometry (matches the painter in index.html / server/main.py)
 # --------------------------------------------------------------------------
 
 BOARD_WIDTH = 1000

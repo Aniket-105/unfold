@@ -1,6 +1,6 @@
 """Preview sketches the way the server draws them, without calling any AI.
 
-Usage (from the smashpaper folder):
+Usage (from the unfold folder):
     python tools/preview_sketch.py tools/examples/rocket.json
     python tools/preview_sketch.py my_sketch.json --out previews/
 
@@ -8,16 +8,11 @@ The input is a JSON file holding either one board action, a list of actions,
 or the board list the model returned. The script writes an SVG (opens in any
 browser) and a PNG when Pillow is installed. Paste a model's output into a file,
 preview it, adjust the shapes or prompt, and repeat.
-
-Generated previews are written outside the repository by default (in the
-system temporary directory); pass ``--out`` explicitly to choose another
-folder, for example ``--out previews/``.
 """
 import argparse
 import json
 import math
 import sys
-import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -27,8 +22,6 @@ from server.lesson.layout import layout_actions  # noqa: E402
 
 COLORS = {"blue": "#2563eb", "orange": "#ea580c", "green": "#16a34a",
           "pink": "#db2777", "yellow": "#ca8a04", "white": "#111111"}
-
-DEFAULT_OUT = Path(tempfile.gettempdir()) / "smashpaper_previews"
 
 
 def _actions(data):
@@ -69,8 +62,7 @@ def write_svg(ops, path, width=1000, height=620):
             parts.append(f'<rect x="{op["x"]}" y="{op["y"]}" width="{op["w"]}" height="{op["h"]}" '
                          f'fill="none" stroke="#555" stroke-width="2"/>')
         elif op["t"] == "text":
-            text = (str(op["text"]).replace("&", "&amp;").replace("<", "&lt;")
-                    .replace(">", "&gt;"))
+            text = str(op["text"]).replace("&", "&amp;").replace("<", "&lt;")
             anchor = "middle" if op.get("center") else "start"
             parts.append(f'<text x="{op["x"]}" y="{op["y"]}" font-family="Arial, sans-serif" '
                          f'font-size="{op.get("size", 16)}" text-anchor="{anchor}" fill="#111">{text}</text>')
@@ -115,13 +107,12 @@ def write_png(ops, path, width=1000, height=620, scale=1.5):
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("json_file")
-    parser.add_argument("--out", default=None,
-                        help="output folder (default: %(default)s, outside the repository)")
+    parser.add_argument("--out", default="previews")
     args = parser.parse_args()
 
     data = json.loads(Path(args.json_file).read_text(encoding="utf-8"))
     result = layout_actions(_actions(data))
-    out = Path(args.out) if args.out else DEFAULT_OUT
+    out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
     stem = Path(args.json_file).stem
     write_svg(result.ops, out / f"{stem}.svg")

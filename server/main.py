@@ -33,14 +33,14 @@ from server.research.brief import build_brief_messages, fallback_brief, parse_br
 from server.sarvam.stream import SarvamStreamError, stream_chat_completions
 
 ROOT = Path(__file__).resolve().parents[1]
-LOGGER = logging.getLogger("smashpaper.sarvam")
+LOGGER = logging.getLogger("unfold.sarvam")
 DATA = ROOT / "data"
 UPLOADS = DATA / "uploads"
 UPLOADS.mkdir(parents=True, exist_ok=True)
-DB = Database(DATA / "smashpaper.db")
+DB = Database(DATA / "unfold.db")
 load_dotenv(ROOT / ".env")
 SARVAM_URL = "https://api.sarvam.ai"
-app = FastAPI(title="Smashpaper", version="0.1.0")
+app = FastAPI(title="Unfold", version="0.1.0")
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["null", "http://127.0.0.1:8000", "http://localhost:8000"],
@@ -63,7 +63,7 @@ def env(name: str, default: str = "") -> str:
 def require_key() -> str:
     key = env("SARVAM_API_KEY")
     if not key:
-        raise HTTPException(503, "Add SARVAM_API_KEY to your .env file, then restart Smashpaper.")
+        raise HTTPException(503, "Add SARVAM_API_KEY to your .env file, then restart Unfold.")
     return key
 
 

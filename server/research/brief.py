@@ -1,6 +1,6 @@
 """Learning-brief construction and chunk relevance ranking for research.
 
-This module is the first research step in the Smashpaper architecture:
+This module is the first research step in the Unfold architecture:
 before any search runs, the setup fields (topic, goal, learner level and
 language) are turned into a short *learning brief* -- what the learner
 wants to understand, 3 to 6 questions to answer, and English search
@@ -261,7 +261,7 @@ _BULLET_RE = re.compile(r"^(?:[-*•]\s+|\d+[.)]\s+)")
 _WHITESPACE_RE = re.compile(r"\s+")
 
 # ---------------------------------------------------------------------------
-# Canonical values for the Smashpaper setup selects / language codes
+# Canonical values for the Unfold setup selects / language codes
 # ---------------------------------------------------------------------------
 
 _LEVEL_ALIASES = {
@@ -297,7 +297,7 @@ _GOAL_ALIASES = {
     "career": "Work",
 }
 
-# Display names (Smashpaper UI) and codes (architecture setup / Sarvam).
+# Display names (Unfold UI) and codes (architecture setup / Sarvam).
 _LANGUAGE_ALIASES = {
     "english": "English", "en": "English", "en-in": "English", "en-us": "English",
     "hindi": "Hindi", "hi": "Hindi", "hi-in": "Hindi",

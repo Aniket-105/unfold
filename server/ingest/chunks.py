@@ -1,4 +1,4 @@
-"""Text chunking for Smashpaper ingestion (architecture: ``server/ingest/chunks.py``).
+"""Text chunking for Unfold ingestion (architecture: ``server/ingest/chunks.py``).
 
 Standard-library only.  This module splits *already-extracted* text from
 PDF, DOCX, PPTX, TXT and Markdown sources into bounded, overlapping chunks

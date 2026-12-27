@@ -1,4 +1,4 @@
-"""SQLite storage layer for Smashpaper (architecture: ``server/db.py``).
+"""SQLite storage layer for Unfold (architecture: ``server/db.py``).
 
 Self-contained, standard library only.  Tables: ``sessions``, ``sources``,
 ``chunks``, ``lessons``, ``beats`` and ``messages`` (plus a ``chunks_fts``
@@ -18,7 +18,7 @@ Two equivalent entry points:
 * :class:`Database` -- holds one connection (thread-safe via a lock) and is
   the recommended API for the server::
 
-      db = Database("data/smashpaper.db")          # or Database(":memory:")
+      db = Database("data/unfold.db")          # or Database(":memory:")
       s = db.create_session(topic="Voltage", minutes=15, language="hi-IN")
       src = db.create_source(s["id"], title="Notes", kind="file")
       ch = db.create_chunk(s["id"], src["id"], "A battery pushes charge ...", page_number=1)
@@ -111,7 +111,7 @@ __all__ = [
     "list_messages",
 ]
 
-DEFAULT_DB_PATH = Path(__file__).resolve().parent.parent / "data" / "smashpaper.db"
+DEFAULT_DB_PATH = Path(__file__).resolve().parent.parent / "data" / "unfold.db"
 
 # Session lifecycle: setup -> research -> syllabus -> classroom states
 # (TEACHING / LISTENING / ANSWERING / RESUMING / WAITING from the build plan,
@@ -556,7 +556,7 @@ def _bulk_items(items: Any, allowed: set[str], entity: str) -> list[dict[str, An
 
 
 def connect(path: str | Path | None = None) -> sqlite3.Connection:
-    """Open a SQLite connection with the Smashpaper schema ready to use.
+    """Open a SQLite connection with the Unfold schema ready to use.
 
     ``path`` may be ``None`` (default :data:`DEFAULT_DB_PATH`), ``":memory:"``,
     or a file path (parent directories are created).  The returned connection
