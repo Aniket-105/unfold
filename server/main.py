@@ -653,13 +653,20 @@ def store_syllabus(req: SyllabusRequest, lessons: list[dict[str, Any]]) -> tuple
             session["id"], title=item["title"], description=item["description"], minutes=item["minutes"],
             goals=[item["description"]], source_chunk_ids=source_chunk_ids,
             quiz=item.get("quiz"), position=index,
-            metadata={"source_ids": list(dict.fromkeys(row["source_id"] for row in evidence))},
+            metadata={"source_ids": list(dict.fromkeys(row["source_id"] for row in evidence)),
+                      "script_version": item.get("script_version", 2),
+                      "minute_plan": item.get("minute_plan", []),
+                      "level": req.level, "language": req.language, "goal": req.goal},
         )
         records = [
             {"beat_id": f"{saved['id']}-b{position + 1}", "position": position,
              "heading": step.get("heading", ""), "say": step.get("say", ""),
              "picture": step.get("picture", ""), "board": step.get("board", []),
-             "ask": step.get("check"), "status": "pending"}
+             "ask": step.get("check"), "status": "pending",
+             "metadata": {"minute_index": step.get("minute_index", 0),
+                          "minute_topic": step.get("minute_topic", ""),
+                          "sketch_level": step.get("sketch_level", "medium"),
+                          "board_ops": step.get("ops", [])}}
             for position, step in enumerate(item["steps"])
         ]
         beats = DB.create_beats(session["id"], saved["id"], records)
@@ -711,11 +718,18 @@ async def _syllabus_result(
         end = start + length
         steps = [step for step in lesson["steps"] if start <= step["minute_index"] < end]
         topics = lesson["topics"][start:end]
+        for step in steps:
+            global_index = step["minute_index"]
+            step["minute_topic"] = lesson["topics"][global_index]
+            step["minute_index"] = global_index - start
         planned.append({
             "title": lesson["title"] if count == 1 else topics[0][:160],
             "description": lesson["description"] if count == 1 else "; ".join(topics)[:500],
             "points": _points(steps),
             "minutes": length, "steps": steps, "script_version": 2,
+            "minute_plan": [{"index": j, "topic": topic,
+                             "paragraph": lesson["paragraphs"][start + j]}
+                            for j, topic in enumerate(topics)],
             "paragraphs": lesson["paragraphs"][start:end],
             "quiz": lesson["quiz"] if i == count - 1 else None,
         })
@@ -965,6 +979,18 @@ async def research_stream(req: ResearchRequest) -> StreamingResponse:
 class TTSRequest(BaseModel):
     text: str = Field(min_length=1, max_length=2400)
     language_code: str = "en-IN"
+    speaker: str | None = None
+
+
+VOICE_CHOICES = {'aparna_en_edtech', 'ritu_en_edtech', 'shubh_enhi_ads', 'ishita_enhi_companion', 'dev_en_conversational'}
+
+
+def tts_voice(req: TTSRequest) -> str:
+    if req.speaker is None:
+        return env("SARVAM_TTS_SPEAKER", "shubh_enhi_ads")
+    if req.speaker not in VOICE_CHOICES:
+        raise HTTPException(422, "Unknown voice.")
+    return req.speaker
 
 
 class BeatsRequest(BaseModel):
@@ -978,6 +1004,8 @@ class BeatsRequest(BaseModel):
 
 class BoardLayoutRequest(BaseModel):
     actions: list[dict[str, Any]] = Field(default_factory=list, max_length=48)
+    beat_id: str | None = Field(default=None, max_length=200)
+    lesson_id: str | None = Field(default=None, max_length=200)
 
 
 class TreeLayoutRequest(BaseModel):
@@ -995,7 +1023,39 @@ async def board_tree(req: TreeLayoutRequest) -> dict[str, Any]:
 @app.post("/api/board/layout")
 async def board_layout(req: BoardLayoutRequest) -> dict[str, Any]:
     result = await asyncio.to_thread(layout_actions, req.actions)  # large diagrams take a few seconds
+    if req.beat_id and req.lesson_id and result.ops:
+        def save_board() -> None:
+            beat = DB.get_beat(req.beat_id)
+            if beat is None or beat["lesson_id"] != req.lesson_id:
+                raise HTTPException(404, "The lesson beat could not be found.")
+            metadata = dict(beat.get("metadata") or {})
+            metadata["board_ops"] = result.ops
+            DB.update_beat(req.beat_id, board=req.actions, metadata=metadata, status="ready")
+        await asyncio.to_thread(save_board)
     return {"ops": result.ops, "errors": result.errors, "warnings": result.warnings, "drawing_skipped": not bool(result.ops)}
+
+
+@app.get("/api/lessons/{lesson_id}/playback")
+async def lesson_playback(lesson_id: str) -> dict[str, Any]:
+    def read() -> dict[str, Any]:
+        lesson = DB.get_lesson(lesson_id)
+        if lesson is None:
+            raise HTTPException(404, "Lesson not found.")
+        steps = []
+        for beat in DB.list_beats(lesson_id):
+            meta = beat.get("metadata") or {}
+            steps.append({
+                "id": beat["id"], "heading": beat["heading"], "say": beat["say"],
+                "picture": beat["picture"], "board": beat["board"], "check": beat["ask"],
+                "minute_index": meta.get("minute_index", 0),
+                "minute_topic": meta.get("minute_topic", ""),
+                "sketch_level": meta.get("sketch_level", "medium"),
+                "ops": meta.get("board_ops", []),
+            })
+        return {"lesson_id": lesson_id, "session_id": lesson["session_id"],
+                "title": lesson["title"], "minutes": lesson["minutes"], "steps": steps,
+                "minute_plan": (lesson.get("metadata") or {}).get("minute_plan", [])}
+    return await asyncio.to_thread(read)
 
 
 class PresetRequest(BaseModel):
@@ -1182,7 +1242,7 @@ async def tts(req: TTSRequest) -> Response:
             response = await client.post(
                 f"{SARVAM_URL}/text-to-speech",
                 headers={"api-subscription-key": key, "Content-Type": "application/json"},
-                json={"text": req.text, "language_code": req.language_code, "model": env("SARVAM_TTS_MODEL", "bulbul:v4-flash"), "speaker": env("SARVAM_TTS_SPEAKER", "shubh_enhi_ads"), "pace": 1.0, "speech_sample_rate": 22050, "output_audio_codec": "mp3"},
+                json={"text": req.text, "language_code": req.language_code, "model": "bulbul:v4-flash" if req.speaker else env("SARVAM_TTS_MODEL", "bulbul:v4-flash"), "speaker": tts_voice(req), "pace": 1.0, "speech_sample_rate": 22050, "output_audio_codec": "mp3"},
             )
         if response.is_error:
             raise upstream_error(response, "Sarvam speech generation failed. Check the selected voice and language.")
@@ -1214,8 +1274,8 @@ async def tts_stream(req: TTSRequest) -> StreamingResponse:
             "POST", f"{SARVAM_URL}/text-to-speech/stream",
             headers={"api-subscription-key": key, "Content-Type": "application/json"},
             json={"text": req.text, "language_code": req.language_code,
-                  "model": env("SARVAM_TTS_MODEL", "bulbul:v4-flash"),
-                  "speaker": env("SARVAM_TTS_SPEAKER", "shubh_enhi_ads"),
+                  "model": "bulbul:v4-flash" if req.speaker else env("SARVAM_TTS_MODEL", "bulbul:v4-flash"),
+                  "speaker": tts_voice(req),
                   "pace": 1.0, "speech_sample_rate": 22050,
                   "output_audio_codec": "mp3"},
         )
@@ -1340,5 +1400,10 @@ async def upload(file: UploadFile = File(...), language: str = Form(default="en-
 @app.get("/")
 async def home() -> FileResponse:
     return FileResponse(ROOT / "index.html")
+
+
+@app.get("/voice-selector.js")
+async def voice_selector() -> FileResponse:
+    return FileResponse(ROOT / "voice-selector.js", media_type="text/javascript")
 
 

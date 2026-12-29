@@ -10,10 +10,8 @@ from typing import Any, Awaitable, Callable
 from fastapi import HTTPException
 
 WORDS_PER_MINUTE = 180
-# 180 words is the target, not a pass/fail rule. Drafts between 120 and 240
-# words are good enough, and anything usable is kept rather than failing.
-MAX_WORD_GAP = 60
-MIN_USABLE_WORDS = 40
+MAX_WORD_GAP = 27
+MIN_USABLE_WORDS = WORDS_PER_MINUTE - MAX_WORD_GAP
 SKETCH_COUNTS = {"simple": 3, "medium": 2, "detailed": 1}
 
 
@@ -26,6 +24,39 @@ def _setting(name: str, default: int, highest: int) -> int:
 
 def _words(text: str) -> int:
     return len(text.split())
+
+
+_SCRIPTS = {
+    "hindi": (0x0900, 0x097F), "marathi": (0x0900, 0x097F),
+    "bengali": (0x0980, 0x09FF), "punjabi": (0x0A00, 0x0A7F),
+    "gujarati": (0x0A80, 0x0AFF), "odia": (0x0B00, 0x0B7F),
+    "tamil": (0x0B80, 0x0BFF), "telugu": (0x0C00, 0x0C7F),
+    "kannada": (0x0C80, 0x0CFF), "malayalam": (0x0D00, 0x0D7F),
+}
+
+
+def _language_matches(text: str, language: str) -> bool:
+    """Check the dominant writing system while allowing technical terms."""
+    name = language.strip().casefold().split("-")[0]
+    codes = {"en": "english", "hi": "hindi", "mr": "marathi", "bn": "bengali",
+             "pa": "punjabi", "gu": "gujarati", "or": "odia", "ta": "tamil",
+             "te": "telugu", "kn": "kannada", "ml": "malayalam"}
+    name = codes.get(name, name)
+    letters = [ord(c) for c in text if c.isalpha()]
+    if not letters:
+        return False
+    if name == "english":
+        return sum(65 <= c <= 90 or 97 <= c <= 122 for c in letters) / len(letters) >= 0.75
+    if name not in _SCRIPTS:
+        return True
+    low, high = _SCRIPTS[name]
+    return sum(low <= c <= high for c in letters) / len(letters) >= 0.55
+
+
+def _usable_parts(parts: list[dict[str, Any]], language: str) -> bool:
+    spoken = " ".join(str(p.get("say") or "") for p in parts)
+    return (abs(_words(spoken) - WORDS_PER_MINUTE) <= MAX_WORD_GAP
+            and _language_matches(spoken, language))
 
 
 def _trim_parts(parts: list[dict[str, Any]], target: int = WORDS_PER_MINUTE) -> list[dict[str, Any]]:
@@ -161,6 +192,13 @@ async def build_continuous_lesson(
     context = (
         f"Topic: {req.topic}\nLevel: {req.level}\nLanguage: {req.language}\n"
         f"Goal: {req.goal}\nDuration: {req.minutes} minutes\n"
+        "Follow the selected level, language and goal in every spoken part. "
+        "Use the selected language in its native script. Keep technical terms in English only when useful. "
+        "For beginners define terms with everyday examples. For intermediate learners explain mechanisms and tradeoffs. "
+        "For advanced learners include precise assumptions, technical depth and limitations. "
+        "For Exam focus on examinable concepts, for Project and Work on practical application, "
+        "for Deep dive on mechanisms, for Curiosity on intuitive explanations, and for Study on understanding. "
+        "Each minute must contain approximately 180 spoken words, with no repetition or filler.\n"
         f"Learner instruction: {req.instruction or '(none)'}\n"
         f"Research brief from the learner's research page: {json.dumps(research_focus, ensure_ascii=False)}\n"
         # Keep each model request small enough that every minute can finish
@@ -329,11 +367,11 @@ Aim for 180 words across all parts, not 180 words per part."""
                     prompt = base_prompt + "\nKeep each spoken part under 2400 characters."
                     continue
                 error = abs(total - WORDS_PER_MINUTE)
-                if error < best_error:
+                if _language_matches(" ".join(str(p["say"]) for p in parts), req.language) and error < best_error:
                     best, best_error = parts, error
                 # Do not spend more provider calls chasing an exact word count
                 # when the current paragraph is already close to the target.
-                if best_error <= MAX_WORD_GAP:
+                if best is not None and best_error <= MAX_WORD_GAP:
                     break
                 prompt = (base_prompt + f"\nPrevious draft: {json.dumps(parts, ensure_ascii=False)}"
                           f"\nThat draft had {total} words. Revise it toward 180 words total, "
@@ -364,7 +402,7 @@ JSON, lists, or commentary."""
                     recovered = _normalize_parts({"paragraph": paragraph}, count, str(minute["topic"]))
                     if recovered and all(len(str(p["say"])) <= 2400 for p in recovered):
                         error = abs(sum(_words(str(p["say"])) for p in recovered) - WORDS_PER_MINUTE)
-                        if error < best_error:
+                        if _language_matches(paragraph, req.language) and error < best_error:
                             best, best_error = recovered, error
                         if best_error <= MAX_WORD_GAP:
                             break
@@ -374,7 +412,7 @@ JSON, lists, or commentary."""
                             raise
                         break
                     await asyncio.sleep(2 ** attempt)
-        if best is None or sum(_words(str(p["say"])) for p in best) < MIN_USABLE_WORDS:
+        if best is None or not _usable_parts(best, req.language):
             raise HTTPException(502, f"Sarvam could not complete minute {index + 1}. Retry once the provider is responding.")
         return [{
             "heading": str(p.get("heading") or minute["topic"])[:160],
@@ -429,7 +467,7 @@ Include every requested minute, without adding another."""
             if word_count > WORDS_PER_MINUTE:
                 parts = _trim_parts(parts)
                 word_count = sum(_words(str(part.get("say") or "")) for part in parts)
-            if word_count < WORDS_PER_MINUTE - MAX_WORD_GAP:
+            if not _usable_parts(parts, req.language):
                 continue
             level = plan[idx]["sketch_level"]
             output[idx - start] = [{
